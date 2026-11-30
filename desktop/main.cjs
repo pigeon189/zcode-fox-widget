@@ -1215,10 +1215,9 @@ app.on('will-quit', (event) => {
   if (!controlOwner || closingLifecycle) return
   event.preventDefault()
   closingLifecycle = true
-  // Cleanup precedes releasing the fixed endpoint. A replacement cannot publish
-  // a new record while this owner still has a chance to remove it.
-  controlOwner.close().then(() => {
-    controlOwner = null
+  // Keep a closing identity after releasing the pipe and until actual process
+  // exit. The exit handler only clears this owner's nonce, never a successor's.
+  controlOwner.close({ retainRecord: true }).then(() => {
     app.quit()
   }).catch((err) => {
     log('lifecycle-close-failed', err.message)

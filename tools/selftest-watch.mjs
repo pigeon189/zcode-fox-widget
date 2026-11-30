@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { spawn } from 'node:child_process'
+import childProcess, { spawn } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'fox-watch-selftest-'))
@@ -23,16 +24,46 @@ fs.mkdirSync(scripts, { recursive: true })
 fs.writeFileSync(path.join(home, 'whale', 'config.json'), JSON.stringify({
   autoStartWidget: false, autoStartOverlay: false, autoStartWithZcode: false,
 }))
+const children = new Set()
+const knownRecords = new Map()
+const originalSpawn = childProcess.spawn
+let preserveTemp = false
+let passed = 0
+let total = 0
+
+// 在 import 控制器之前接管本测试的 spawn；包括 startWatcher 的 detached 句柄。
+// 终止权限来自一直持有的 ChildProcess，不来自锁中的 PID 或进程名。
+childProcess.spawn = (...args) => {
+  const proc = originalSpawn(...args)
+  proc.ownedSpawn = { executable: args[0], args: args[1], instanceId: args[2]?.env?.FOX_WATCH_INSTANCE_ID }
+  proc.spawnError = null
+  proc.hasSpawned = false
+  proc.descendants = new Map()
+  proc.once('spawn', () => { proc.hasSpawned = true })
+  proc.on('error', (err) => { if (!proc.hasSpawned) proc.spawnError = err; else proc.controlError = err })
+  proc.on('message', (message) => {
+    if (message?.type === 'owned-spawn') proc.descendants.set(message.id, { ...message, exited: false })
+    if (message?.type === 'owned-exit') {
+      const owned = proc.descendants.get(message.id)
+      if (owned) Object.assign(owned, { exited: true, exitCode: message.exitCode, signal: message.signal, error: message.error })
+    }
+    if (message?.type === 'kill-error') {
+      const owned = proc.descendants.get(message.id)
+      if (owned) owned.controlError = message.error
+    }
+    if (message?.type === 'start-result') { proc.startResult = message.result; proc.reportedSpawnCount = message.spawnCount }
+  })
+  children.add(proc)
+  return proc
+}
+syncBuiltinESMExports()
+
 const watch = await import(pathToFileURL(path.join(root, 'lib', 'watch-install.mjs')).href)
 const { default: helper } = await import(pathToFileURL(path.join(root, 'lib', 'instance-lifecycle.cjs')).href)
 const control = watch.watchLifecycle()
 const entry = watch.watchScript()
 const lockFile = watch.watchLockFile()
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const children = new Set()
-const knownRecords = new Map()
-let passed = 0
-let total = 0
 
 function remember(record) {
   if (record?.instanceId) knownRecords.set(record.instanceId, record)
@@ -42,13 +73,11 @@ function child(args, env = {}) {
   const proc = spawn(process.execPath, args, {
     windowsHide: true, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
+  proc.isStartClient = args[0] === clientScript
   proc.output = ''
   proc.errors = ''
   proc.stdout.on('data', (chunk) => { proc.output += chunk })
   proc.stderr.on('data', (chunk) => { proc.errors += chunk })
-  proc.spawnError = null
-  proc.on('error', (err) => { proc.spawnError = err })
-  children.add(proc)
   return proc
 }
 async function until(fn, timeoutMs = 10000) {
@@ -76,46 +105,117 @@ async function ready() {
   })
 }
 async function start(opts) {
-  const result = await watch.startWatcher(opts)
-  try { remember(control.readRecord()) } catch {}
-  return result
+  try { return await watch.startWatcher(opts) }
+  finally { try { remember(control.readRecord()) } catch {} }
 }
-async function cleanup() {
-  try { remember(control.readRecord()) } catch {}
-  for (const record of knownRecords.values()) {
-    await control.requestQuit(record, { timeoutMs: 150 })
+function send(proc, message, errors) {
+  try {
+    proc.send(message, (err) => { if (err) errors.push('IPC: ' + err.message) })
+  } catch (err) { errors.push('IPC: ' + err.message) }
+}
+function remoteExited(owned) {
+  // 控制 client 意外退出时，只允许用 PID 观察“已死亡”，从不向 PID 发信号。
+  return owned.exited || (Number.isInteger(owned.pid) && !helper.isProcessAlive(owned.pid))
+}
+function descendantsExited(proc) { return [...proc.descendants.values()].every(remoteExited) }
+function controllerSettled(proc) {
+  // 即使 client 在 spawn 与 IPC 上报之间崩溃，也不能把“没有收到 child”当没有 child。
+  return !proc.isStartClient || (Number.isInteger(proc.reportedSpawnCount) && proc.reportedSpawnCount === proc.descendants.size)
+}
+function cleanupSnapshot(details = {}) {
+  return {
+    directory: temp, ...details, records: [...knownRecords.values()],
+    children: [...children].map((proc) => ({
+      pid: proc.pid, exited: exited(proc), alive: helper.isProcessAlive(proc.pid), exitCode: proc.exitCode, signal: proc.signalCode,
+      spawnError: proc.spawnError?.message, spawn: proc.ownedSpawn, controllerSettled: controllerSettled(proc),
+      descendants: [...proc.descendants.values()],
+    })),
   }
-  for (const proc of children) {
-    if (!exited(proc) && proc.connected) proc.send({ command: 'exit' })
-  }
-  for (const proc of children) {
-    if (!exited(proc)) {
-      try { await waitExit(proc, 6000) } catch {
-        // 只持有本测试直接 spawn 出来的 ChildProcess；从不按锁 PID 发信号。
-        proc.kill()
-        await until(() => exited(proc), 3000)
+}
+function retainDiagnostics(err, details) {
+  preserveTemp = true
+  try {
+    fs.writeFileSync(path.join(temp, 'cleanup-diagnostics.json'), JSON.stringify(cleanupSnapshot({ error: err.stack || String(err), ...details }), null, 2))
+  } catch (writeError) { console.error('Cannot write cleanup diagnostics: ' + writeError.message) }
+  console.error('SELFTEST_RETAINED ' + JSON.stringify({ directory: temp, lockFile }))
+}
+async function cleanup({ graceMs = 600, exitMs = 3000 } = {}) {
+  const quitFailures = [], errors = [], forced = []
+  const ownsPid = (pid) => [...children].some((proc) => proc.pid === pid || [...proc.descendants.values()].some((owned) => owned.pid === pid))
+  const allExited = () => [...children].every((proc) => controllerSettled(proc) && exited(proc) && descendantsExited(proc))
+  const released = new Set()
+  function releaseControllers() {
+    for (const proc of children) {
+      // client 必须先处理并确认其 detached children 退出，不能先杀掉控制链。
+      if (!exited(proc) && proc.connected && controllerSettled(proc) && descendantsExited(proc) && !released.has(proc)) {
+        released.add(proc)
+        send(proc, { command: 'exit' }, errors)
       }
     }
   }
-  for (const record of knownRecords.values()) {
-    if (record.pid !== process.pid) await until(() => !helper.isProcessAlive(record.pid), 6000)
+  async function waitForExit(timeoutMs) {
+    const deadline = Date.now() + timeoutMs
+    do {
+      releaseControllers()
+      if (allExited()) return true
+      await sleep(30)
+    } while (Date.now() < deadline)
+    return allExited()
   }
-  children.clear()
-  knownRecords.clear()
-  fs.rmSync(lockFile, { force: true })
-  fs.rmSync(watch.watchVbsFile(startup), { force: true })
+  try {
+    try { remember(control.readRecord()) } catch (err) { errors.push('Record: ' + err.message) }
+    for (const record of knownRecords.values()) {
+      if (!ownsPid(record.pid) || !helper.isProcessAlive(record.pid)) continue
+      try {
+        const quit = await control.requestQuit(record, { timeoutMs: 150 })
+        if (!quit.ok) quitFailures.push({ record, result: quit })
+      } catch (err) { quitFailures.push({ record, error: err.message }) }
+    }
+    if (!await waitForExit(graceMs)) {
+      for (const proc of children) {
+        for (const owned of proc.descendants.values()) {
+          if (!remoteExited(owned) && !exited(proc) && proc.connected) {
+            send(proc, { command: 'kill-owned', id: owned.id }, errors)
+            forced.push({ controller: proc.pid, pid: owned.pid, id: owned.id })
+          }
+        }
+        if (!exited(proc) && controllerSettled(proc) && descendantsExited(proc)) {
+          try { forced.push({ pid: proc.pid, accepted: proc.kill('SIGKILL') }) }
+          catch (err) { errors.push('ChildProcess.kill: ' + err.message) }
+        }
+      }
+      if (!await waitForExit(exitMs)) throw new Error('Cleanup cannot confirm every owned child/daemon exited; later cases are aborted and control/diagnostics are retained')
+    }
+    let current
+    try { current = control.readRecord() } catch (err) { errors.push('Record: ' + err.message) }
+    // 当前测试 PID 是负向用例主动写入的哨兵；其它未知活 PID 只能保留，不能 kill。
+    if (current && current.pid !== process.pid && !ownsPid(current.pid) && helper.isProcessAlive(current.pid)) {
+      throw new Error('Cleanup found an untracked live record; no PID signal or record deletion is allowed')
+    }
+    // 只有全部句柄/远程退出报告已确认后才允许删控制文件或清空追踪集合。
+    fs.rmSync(lockFile, { force: true })
+    fs.rmSync(watch.watchVbsFile(startup), { force: true })
+    children.clear()
+    knownRecords.clear()
+    return { quitFailures, forced }
+  } catch (err) {
+    retainDiagnostics(err, { quitFailures, errors, forced })
+    throw err
+  }
 }
 async function test(name, fn) {
+  if (process.argv.includes('--cleanup-retention-probe') !== name.startsWith('retention-probe ')) return
+  if (process.argv.includes('--cleanup-regression-only') && !name.startsWith('harness ')) return
   total++
-  try {
-    await fn()
-    passed++
-    console.log('PASS ' + name)
-  } catch (err) {
+  let failed = false
+  try { await fn() }
+  catch (err) {
+    failed = true
     console.error('FAIL ' + name + '\n' + (err.stack || err))
-  } finally {
-    await cleanup()
   }
+  // 清理失败直接冒泡到整轮：不继续下一个 case，也不把此 case 计为通过。
+  await cleanup()
+  if (!failed) { passed++; console.log('PASS ' + name) }
 }
 
 // 受控 owner 用真实的共享握手协议，但绝不调用挂件/网络功能。scripts 与 HOME 分离。
@@ -128,21 +228,71 @@ let owner,closing=false;
 async function exit(){if(closing)return;closing=true;await owner.close();process.exit(0)}
 (async()=>{
  const record={kind:'zcode-fox-widget-watch',protocol:1,pid:process.pid,instanceId:newInstanceId(),script:'old-install/lib/zcode-watch.mjs',executable:process.execPath,sourceHash:'old-source'};
- owner=await control.serve(record,{onQuit:mode==='refuse-exit'?()=>{}:exit});
+ owner=await control.serve(record,{onQuit:mode.startsWith('refuse')?()=>{}:exit});
  process.on('exit',()=>owner.cleanup());
- process.on('message',m=>{if(m.command==='exit')exit()});
+ process.on('message',m=>{if(m.command==='exit'&&mode!=='refuse-all')exit()});
+ if(process.env.FOX_SELFTEST_RESCUE){
+  setInterval(()=>{if(require('node:fs').existsSync(process.env.FOX_SELFTEST_RESCUE))exit()},30);
+  setTimeout(exit,20000);
+ }
  process.stdout.write(JSON.stringify(owner.record)+'\\n');
 })().catch(e=>{process.stderr.write(e.stack);process.exit(1)});
 `)
 const clientScript = path.join(scripts, 'watch-client.mjs')
 fs.writeFileSync(clientScript, `
-import {startWatcher} from ${JSON.stringify(pathToFileURL(path.join(root, 'lib', 'watch-install.mjs')).href)};
-const r=await startWatcher();console.log(JSON.stringify(r));process.exit(r.ok?0:1);
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+const spawn=childProcess.spawn, owned=new Map();let sequence=0,settled=false;
+const exited=p=>p.exitCode!==null||p.signalCode!==null||p.spawnFailed;
+const report=m=>{if(process.connected)process.send(m,()=>{})};
+childProcess.spawn=(...args)=>{
+ const p=spawn(...args),id=String(++sequence);owned.set(id,p);
+ // 故障注入点：已真正 detached spawn，但尚未发出任何子进程报告。
+ if(process.env.FOX_SELFTEST_DROP_SPAWN_REPORT==='1')process.exit(7);
+ let spawned=false;p.once('spawn',()=>{spawned=true});
+ report({type:'owned-spawn',id,pid:p.pid,instanceId:args[2]?.env?.FOX_WATCH_INSTANCE_ID});
+ p.once('exit',(exitCode,signal)=>report({type:'owned-exit',id,exitCode,signal}));
+ p.on('error',e=>{if(!spawned){p.spawnFailed=true;report({type:'owned-exit',id,error:e.message})}});
+ return p;
+};
+syncBuiltinESMExports();
+// 结果送达后仍保留句柄与 IPC；父 harness 确认 descendants 全退出后才放 client 退出。
+setInterval(()=>{},1000);
+process.on('message',m=>{
+ if(m.command==='kill-owned'){
+  const p=owned.get(m.id);if(p&&!exited(p)){try{p.kill('SIGKILL')}catch(e){report({type:'kill-error',id:m.id,error:e.message})}}
+ }
+ if(m.command==='exit'&&settled&&[...owned.values()].every(exited))process.exit(0);
+});
+const {startWatcher}=await import(${JSON.stringify(pathToFileURL(path.join(root, 'lib', 'watch-install.mjs')).href)});
+try{
+ const r=await startWatcher(process.env.FOX_SELFTEST_START_OPTIONS?JSON.parse(process.env.FOX_SELFTEST_START_OPTIONS):{});
+ settled=true;console.log(JSON.stringify(r));report({type:'start-result',result:r,spawnCount:sequence});
+}catch(e){settled=true;console.error(e.stack);report({type:'start-result',result:{ok:false,error:e.message},spawnCount:sequence})}
 `)
 const earlyExitScript = path.join(scripts, 'early-exit.mjs')
 fs.writeFileSync(earlyExitScript, 'process.exit(0)\n')
-async function fixture(mode = 'normal') {
-  const proc = child([ownerScript, path.join(home, 'whale'), mode])
+// 真实 detached 启动、真实握手拒绝；救援文件和超时只防止回归本身遗留进程。
+const cleanupOwnerScript = path.join(scripts, 'cleanup-owner.mjs')
+fs.writeFileSync(cleanupOwnerScript, `
+import fs from 'node:fs';
+import {watchLifecycle,watcherSource} from ${JSON.stringify(pathToFileURL(path.join(root, 'lib', 'watch-install.mjs')).href)};
+const control=watchLifecycle();
+const owner=await control.serve({...watcherSource(process.argv[1]),pid:process.pid,instanceId:process.env.FOX_WATCH_INSTANCE_ID});
+let closing=false,broken=false;
+async function exit(){if(closing)return;closing=true;await owner.close();process.exit(0)}
+setInterval(async()=>{
+ if(fs.existsSync(process.env.FOX_SELFTEST_RESCUE))return exit();
+ const trigger=process.env.FOX_SELFTEST_BREAK_CONTROL;
+ if(trigger&&!broken&&fs.existsSync(trigger)){
+  broken=true;await owner.close();control.writeRecord(owner.record);fs.writeFileSync(trigger+'.done','');
+ }
+},30);
+setTimeout(exit,20000);
+`)
+
+async function fixture(mode = 'normal', env = {}) {
+  const proc = child([ownerScript, path.join(home, 'whale'), mode], env)
   await until(() => proc.output.includes('\n') || exited(proc))
   assert.equal(exited(proc), false, proc.errors)
   const record = remember(JSON.parse(proc.output.trim()))
@@ -151,6 +301,102 @@ async function fixture(mode = 'normal') {
 }
 
 try {
+  await test('retention-probe 真实 owner 拒绝退出且后备终止不可用', async () => {
+    const rescue = path.join(temp, 'rescue-retained')
+    if (process.env.FOX_SELFTEST_RETENTION_SCENARIO === 'lost-spawn-report') {
+      const client = child([clientScript], {
+        FOX_SELFTEST_DROP_SPAWN_REPORT: '1',
+        FOX_SELFTEST_START_OPTIONS: JSON.stringify({ script: cleanupOwnerScript, env: { FOX_SELFTEST_RESCUE: rescue } }),
+      })
+      assert.equal(await waitExit(client), 7)
+      await ready()
+      return
+    }
+    const { proc } = await fixture('refuse-all', { FOX_SELFTEST_RESCUE: rescue })
+    // 注入“句柄终止不可用”，但被测 owner / 拒绝 quit / IPC 与退出等待全部真实。
+    proc.kill = () => { throw new Error('injected ChildProcess termination unavailable') }
+  })
+  await test('retention-probe 后续 case 不应执行', async () => {
+    fs.writeFileSync(path.join(temp, 'later-case-ran'), '')
+  })
+
+  await test('harness 清理间接 detached daemon：真实 quit 拒绝后仍确认退出', async () => {
+    const rescue = path.join(temp, 'rescue-refused-quit')
+    let record
+    try {
+      const result = await start({ script: cleanupOwnerScript, env: { FOX_SELFTEST_RESCUE: rescue } })
+      assert.equal(result.ok, true)
+      record = control.readRecord()
+      assert.equal((await control.requestQuit(record, { timeoutMs: 150 })).ok, false)
+      const report = await cleanup()
+      assert.ok(report.quitFailures.some((failure) => failure.record.pid === record.pid))
+      assert.ok(report.forced.some((attempt) => attempt.pid === record.pid))
+      assert.equal(helper.isProcessAlive(record.pid), false)
+    } finally {
+      fs.writeFileSync(rescue, '')
+      if (record) await until(() => !helper.isProcessAlive(record.pid), 10000)
+    }
+  })
+
+  await test('harness 跨进程 client 保留 daemon 句柄：真实握手端点失效仍可隔离清理', async () => {
+    const rescue = path.join(temp, 'rescue-broken-control')
+    const trigger = path.join(temp, 'break-control')
+    let record
+    try {
+      const client = child([clientScript], { FOX_SELFTEST_START_OPTIONS: JSON.stringify({
+        script: cleanupOwnerScript, env: { FOX_SELFTEST_RESCUE: rescue, FOX_SELFTEST_BREAK_CONTROL: trigger },
+      }) })
+      await until(() => client.startResult || exited(client))
+      assert.equal(client.startResult?.ok, true, client.errors + client.output)
+      record = control.readRecord()
+      assert.ok([...client.descendants.values()].some((owned) => owned.pid === record.pid))
+      fs.writeFileSync(trigger, '')
+      await until(() => fs.existsSync(trigger + '.done'))
+      assert.equal((await control.requestQuit(record, { timeoutMs: 150 })).ok, false)
+      assert.equal(helper.isProcessAlive(record.pid), true)
+      const report = await cleanup()
+      assert.ok(report.forced.some((attempt) => attempt.controller === client.pid && attempt.pid === record.pid))
+      assert.equal(helper.isProcessAlive(record.pid), false)
+      assert.equal(exited(client), true)
+    } finally {
+      fs.writeFileSync(rescue, '')
+      if (record) await until(() => !helper.isProcessAlive(record.pid), 10000)
+    }
+  })
+
+  await test('harness 无法确认退出时保留记录和诊断目录、失败退出且禁止后续 case', async () => {
+    for (const scenario of ['termination-unavailable', 'lost-spawn-report']) {
+      const probe = child([fileURLToPath(import.meta.url), '--cleanup-retention-probe'], { FOX_SELFTEST_RETENTION_SCENARIO: scenario })
+      let directory, ownerPid
+      try {
+        assert.equal(await waitExit(probe, 15000), 1, probe.errors + probe.output)
+        const marker = probe.errors.split(/\r?\n/).find((line) => line.startsWith('SELFTEST_RETAINED '))
+        assert.ok(marker, probe.errors + probe.output)
+        directory = JSON.parse(marker.slice('SELFTEST_RETAINED '.length)).directory
+        const diagnostics = JSON.parse(fs.readFileSync(path.join(directory, 'cleanup-diagnostics.json'), 'utf8'))
+        const record = JSON.parse(fs.readFileSync(path.join(directory, 'home', 'whale', 'zcode-watch.lock'), 'utf8'))
+        ownerPid = record.pid
+        if (scenario === 'termination-unavailable') {
+          assert.ok(diagnostics.children.some((owned) => owned.pid === ownerPid && owned.alive && !owned.exited))
+          assert.ok(diagnostics.errors.some((error) => error.includes('injected ChildProcess termination unavailable')))
+        } else {
+          assert.ok(diagnostics.records.some((owned) => owned.pid === ownerPid))
+          assert.ok(diagnostics.children.some((owned) => owned.exited && !owned.controllerSettled && owned.descendants.length === 0))
+        }
+        assert.equal(fs.existsSync(path.join(directory, 'scripts', 'controlled-owner.cjs')), true)
+        assert.equal(fs.existsSync(path.join(directory, 'later-case-ran')), false)
+        assert.match(probe.output, /0\/1 通过/)
+      } finally {
+        if (directory) {
+          fs.writeFileSync(path.join(directory, 'rescue-retained'), '')
+          if (ownerPid) await until(() => !helper.isProcessAlive(ownerPid), 10000)
+          // 故障现场断言后，救援也必须证实进程已退出才能删除嵌套测试目录。
+          if (ownerPid && !helper.isProcessAlive(ownerPid)) fs.rmSync(directory, { recursive: true, force: true })
+        }
+      }
+    }
+  })
+
   await test('Startup 安装幂等，VBS 引号与隔离路径正确', async () => {
     const quoted = watch.buildWatchVbs('C:\\Program Files\\node.exe', 'C:\\A B\\zcode-watch.mjs')
     assert.ok(quoted.includes('""C:\\Program Files\\node.exe"" ""C:\\A B\\zcode-watch.mjs"" --daemon'))
@@ -305,8 +551,9 @@ try {
     const direct = Array.from({ length: 2 }, () => child([entry, '--daemon']))
     const results = []
     for (const proc of clients) {
-      assert.equal(await waitExit(proc), 0, proc.errors + proc.output)
-      results.push(JSON.parse(proc.output.trim()))
+      await until(() => proc.startResult || exited(proc))
+      assert.equal(proc.startResult?.ok, true, proc.errors + proc.output)
+      results.push(proc.startResult)
     }
     const winner = await ready()
     assert.ok(results.every((result) => result.ok && result.pid === winner.pid))
@@ -399,8 +646,26 @@ try {
   console.error(err.stack || err)
   process.exitCode = 1
 } finally {
-  try { await cleanup() } catch (err) { console.error('cleanup failed: ' + (err.stack || err)); process.exitCode = 1 }
-  fs.rmSync(temp, { recursive: true, force: true })
+  if (!preserveTemp) {
+    try { await cleanup() }
+    catch (err) { console.error('cleanup failed: ' + (err.stack || err)); process.exitCode = 1 }
+  }
+  if (!preserveTemp) {
+    try { fs.rmSync(temp, { recursive: true, force: true }) }
+    catch (err) { retainDiagnostics(err); process.exitCode = 1 }
+  } else {
+    // 失败时保留现场而不是强制 process.exit；释放本 harness 的等待句柄。
+    // 不能确认退出的实例及其控制链仍完整记录在隔离目录里。
+    for (const proc of children) {
+      if (proc.connected) proc.disconnect()
+      proc.stdout?.destroy()
+      proc.stderr?.destroy()
+      proc.unref()
+    }
+    process.exitCode = 1
+  }
+  childProcess.spawn = originalSpawn
+  syncBuiltinESMExports()
   for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key]
   Object.assign(process.env, savedEnv)
   console.log('看门狗生命周期自检：' + passed + '/' + total + ' 通过')

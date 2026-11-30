@@ -11,6 +11,8 @@ import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import vm from 'node:vm'
+import { createRequire } from 'node:module'
 import lifecycleTools from '../lib/instance-lifecycle.cjs'
 
 const { createLifecycle, newInstanceId, enumerateProcesses, isOwnProcessCommandLine, isProcessAlive } = lifecycleTools
@@ -29,7 +31,11 @@ if (process.argv[2] === '--fixture') {
     done = true
     try { if (owner) await owner.close() } finally { process.exit(0) }
   }
-  process.on('message', (message) => { if (message === 'test-exit') exit() })
+  process.on('message', (message) => {
+    if (message === 'test-exit') exit()
+    if (message === 'begin-closing') owner.close({ retainRecord: true }).then(() => process.send?.('closing'))
+  })
+  process.once('exit', () => owner?.cleanup())
   process.on('SIGTERM', exit)
   if (mode === 'exit') process.exit(7)
   if (mode === 'never-ready') {
@@ -77,7 +83,7 @@ if (process.argv[2] === '--fixture') {
     }
     if (child.exitCode === null && child.signalCode === null) throw new Error('Controlled test child did not exit: ' + child.pid)
   }
-  function harness({ mode = 'normal', enumerate, spawnOverride, dir = directory() } = {}) {
+  function harness({ mode = 'normal', enumerate, isAlive, spawnOverride, dir = directory() } = {}) {
     const entryDir = path.join(dir, 'desktop')
     const markerDir = path.join(dir, 'runtime', 'dist')
     const exe = process.platform === 'win32' ? path.join(markerDir, 'electron.exe') : process.platform === 'darwin'
@@ -86,7 +92,7 @@ if (process.argv[2] === '--fixture') {
     const launched = []
     let spawnCount = 0
     const controller = createOverlayController({
-      dataDir: dir, markerDir, entryDir,
+      dataDir: dir, markerDir, entryDir, isAlive,
       installed: () => true, resolveExe: () => exe,
       ensureServer: async () => ({ running: true, port: 39321 }),
       profileDir: () => path.join(dir, 'profile'),
@@ -170,7 +176,11 @@ if (process.argv[2] === '--fixture') {
       assert.equal(fs.readFileSync(infoFile, 'utf8'), info)
       assert.equal(server.listening, true)
     }
-    try { await fn({ runEntry, assertUntouched }) }
+    function assertStartCancelled() {
+      const marker = JSON.parse(fs.readFileSync(path.join(data, 'start-generation.json'), 'utf8'))
+      assert.match(marker.generation, /^[a-f0-9]{64}$/, 'Failed close must still cancel previously queued startup')
+    }
+    try { await fn({ runEntry, assertUntouched, assertStartCancelled }) }
     finally {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))
@@ -295,6 +305,28 @@ if (process.argv[2] === '--fixture') {
         }
       } finally { await owner.close() }
     })
+    for (const field of ['command', 'challenge']) {
+      await test('raw pipe nested malformed ' + field + ' 不会崩溃受控 owner 进程', async () => {
+        const h = harness()
+        assert.equal((await h.start()).started, true)
+        const child = h.launched[0]
+        try {
+          const input = { v: 1, pid: child.pid, command: 'probe', challenge: newInstanceId(), proof: newInstanceId(),
+            [field]: { toString: 1, valueOf: 1 } }
+          await new Promise((resolve, reject) => {
+            const socket = net.createConnection(h.lifecycle.controlEndpoint)
+            socket.setTimeout(1500, () => { socket.destroy(); reject(new Error('Raw pipe test timed out')) })
+            socket.on('error', (err) => err.code === 'ECONNRESET' ? resolve() : reject(err))
+            socket.on('data', () => {})
+            socket.on('close', resolve)
+            socket.on('connect', () => socket.end(JSON.stringify(input) + '\n'))
+          })
+          await sleep(30)
+          assert.equal((await h.lifecycle.probe()).ok, true, 'Malformed ' + field + ' killed the owner')
+          assert.equal(child.exitCode, null)
+        } finally { await stopChild(child) }
+      })
+    }
     await test('未知 listener 回显请求不能伪造 HMAC 身份且收不到 nonce', async () => {
       const lifecycle = createLifecycle({ dataDir: directory(), name: 'overlay' })
       const record = { pid: process.pid, instanceId: newInstanceId(), state: 'ready' }
@@ -358,6 +390,49 @@ if (process.argv[2] === '--fixture') {
       try { await first.close(); first.cleanup(); assert.equal((await lifecycle.probe()).record.instanceId, second.record.instanceId) }
       finally { await second.close() }
     })
+    await test('retainRecord close 保留 closing 标记直到 exit cleanup，默认 close 不变', async () => {
+      const lifecycle = createLifecycle({ dataDir: directory(), name: 'overlay' })
+      const owner = await lifecycle.serve({ pid: process.pid, instanceId: newInstanceId() })
+      try {
+        await owner.close({ retainRecord: true })
+        assert.equal(lifecycle.readRecord()?.state, 'closing')
+        assert.equal((await lifecycle.probe(owner.record)).ok, false)
+        assert.equal(owner.cleanup(), true)
+        assert.equal(lifecycle.readRecord(), null)
+      } finally { owner.cleanup(); await owner.close() }
+    })
+    await test('desktop main 真实 will-quit 到 process exit 事件期间保留 closing 归属', async () => {
+      const dir = directory(), lifecycle = createLifecycle({ dataDir: dir, name: 'overlay' })
+      const owner = await lifecycle.serve({ pid: process.pid, instanceId: newInstanceId() })
+      const app = new EventEmitter(), fakeProcess = new EventEmitter(), ipcMain = new EventEmitter()
+      let quits = 0
+      app.commandLine = { appendSwitch() {} }
+      app.whenReady = () => new Promise(() => {}) // no BrowserWindow or renderer is created
+      app.exit = (code) => assert.fail('Unexpected desktop exit: ' + code)
+      app.quit = () => {
+        quits++
+        app.emit('before-quit')
+        app.emit('will-quit', { preventDefault() {} })
+      }
+      ipcMain.handle = () => {}
+      Object.assign(fakeProcess, { pid: process.pid, execPath: process.execPath, platform: process.platform,
+        env: { ZCODE_HOME: dir, WHALE_DATA_DIR: dir, WHALE_OVERLAY_LOG: '0' } })
+      const main = path.resolve(path.dirname(self), '../desktop/main.cjs'), require = createRequire(main)
+      const context = vm.createContext({ console, Buffer, process: fakeProcess, __dirname: path.dirname(main),
+        setTimeout, clearTimeout, setInterval: () => ({ unref() {} }), clearInterval() {}, fixtureOwner: owner,
+        require: (id) => id === 'electron' ? { app, ipcMain, screen: new EventEmitter() } : require(id) })
+      try {
+        vm.runInContext(fs.readFileSync(main, 'utf8'), context, { filename: main })
+        vm.runInContext('controlOwner = fixtureOwner', context)
+        app.quit()
+        for (let i = 0; i < 100 && quits < 2; i++) await sleep(5)
+        assert.equal(quits, 2, 'will-quit must resume app.quit after closing the endpoint')
+        assert.equal(lifecycle.readRecord()?.state, 'closing', 'Real desktop handler discarded identity before exit')
+        assert.equal((await lifecycle.probe(owner.record)).ok, false)
+        fakeProcess.emit('exit', 0)
+        assert.equal(lifecycle.readRecord(), null, 'Real process exit handler must clean its retained record')
+      } finally { owner.cleanup(); await owner.close() }
+    })
     await test('原子记录发布无截断 JSON，坏记录/IO 错误不静默', async () => {
       const dir = directory(), lifecycle = createLifecycle({ dataDir: dir, name: 'overlay' })
       for (let i = 0; i < 20; i++) {
@@ -384,13 +459,15 @@ if (process.argv[2] === '--fixture') {
       await assert.rejects(a.withLock(() => { throw new Error('mock operation failure') }), /mock operation failure/)
       assert.equal(await b.withLock(() => 42), 42)
     })
-    await test('starting 假 PID 被无关进程复用可安全恢复', async () => {
-      const h = harness()
-      h.lifecycle.writeRecord({ pid: process.pid, launcherPid: process.pid, instanceId: newInstanceId(), state: 'starting' })
-      assert.equal((await h.start()).started, true)
-      assert.equal(h.spawnCount(), 1)
-      assert.equal((await h.stop()).ok, true)
-      assert.equal(h.lifecycle.readRecord(), null)
+    await test('starting/closing 假 PID 被无关进程复用可安全恢复', async () => {
+      for (const state of ['starting', 'closing']) {
+        const h = harness()
+        h.lifecycle.writeRecord({ pid: process.pid, launcherPid: process.pid, instanceId: newInstanceId(), state })
+        assert.equal((await h.start()).started, true)
+        assert.equal(h.spawnCount(), 1)
+        assert.equal((await h.stop()).ok, true)
+        assert.equal(h.lifecycle.readRecord(), null)
+      }
     })
     await test('并发 start 只生成一个受控子进程', async () => {
       const h = harness()
@@ -462,6 +539,101 @@ if (process.argv[2] === '--fixture') {
       await stopChild(h.launched[0])
       assert.equal(h.lifecycle.readRecord(), null)
     })
+    await test('controller exiting-window 有界等待且真实退出后重启，不误复用 legacy', async () => {
+      const h = harness()
+      assert.equal((await h.start()).started, true)
+      const child = h.launched[0], oldId = h.lifecycle.readRecord().instanceId
+      try {
+        const closing = new Promise((resolve) => {
+          const listener = (message) => { if (message === 'closing') { child.off('message', listener); resolve(message) } }
+          child.on('message', listener)
+        })
+        child.send('begin-closing')
+        assert.equal(await closing, 'closing')
+        const result = await h.start({ exitTimeoutMs: 80 })
+        assert.equal(result.running, false, 'An exiting controlled process must not be reused as legacy')
+        assert.equal(result.code, 'CLOSING_TIMEOUT')
+        assert.equal(h.spawnCount(), 1)
+        const restarting = h.start({ exitTimeoutMs: 1500 })
+        await sleep(70)
+        await stopChild(child)
+        const next = await restarting
+        assert.equal(next.started, true)
+        assert.notEqual(next.instanceId, oldId)
+        assert.equal(h.spawnCount(), 2)
+        assert.equal((await h.stop()).ok, true)
+      } finally { await stopChild(child) }
+    })
+    await test('stop 原 owner 退出且 PID 被明确 foreign 复用不报 STOP_TIMEOUT', async () => {
+      let h, oldPid
+      h = harness({
+        isAlive: (pid) => pid === oldPid || isProcessAlive(pid),
+        enumerate: () => ({ ok: true, processes: h.launched.map((child) => ({ pid: child.pid,
+          commandLine: child.exitCode === null && child.signalCode === null ? h.ownCommand : quote(process.execPath) + ' foreign-app.cjs' })) }),
+      })
+      assert.equal((await h.start()).started, true)
+      oldPid = h.launched[0].pid
+      const result = await h.stop({ exitTimeoutMs: 400 })
+      assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(h.lifecycle.readRecord(), null)
+      assert.equal((await h.lifecycle.probe({ pid: oldPid, instanceId: newInstanceId() })).ok, false)
+    })
+    await test('stop 明确 foreign PID 也不能绕过尚未关闭的 owner 端点', async () => {
+      let h, foreign = false
+      h = harness({ mode: 'ignore-quit', enumerate: () => ({ ok: true, processes: h.launched.map((child) => ({
+        pid: child.pid, commandLine: foreign ? quote(process.execPath) + ' foreign-app.cjs' : h.ownCommand,
+      })) }) })
+      assert.equal((await h.start()).started, true)
+      const record = h.lifecycle.readRecord(), requestQuit = h.lifecycle.requestQuit
+      h.lifecycle.requestQuit = async (...args) => { const result = await requestQuit(...args); foreign = true; return result }
+      try {
+        assert.equal((await h.stop({ exitTimeoutMs: 100 })).code, 'STOP_TIMEOUT')
+        assert.deepEqual(h.lifecycle.readRecord(), record)
+        assert.equal(isProcessAlive(h.launched[0].pid), true)
+      } finally { await stopChild(h.launched[0]) }
+    })
+    await test('stop foreign PID 恢复可清本人残留记录但不清后继 nonce', async () => {
+      for (const successor of [false, true]) {
+        let h, oldPid
+        h = harness({ isAlive: (pid) => pid === oldPid || isProcessAlive(pid),
+          enumerate: () => ({ ok: true, processes: h.launched.map((child) => ({ pid: child.pid,
+            commandLine: child.exitCode === null ? h.ownCommand : quote(process.execPath) + ' foreign-app.cjs' })) }),
+        })
+        assert.equal((await h.start()).started, true)
+        const child = h.launched[0], old = h.lifecycle.readRecord(), requestQuit = h.lifecycle.requestQuit
+        oldPid = child.pid
+        const retained = successor ? { ...old, instanceId: newInstanceId(), state: 'starting' } : old
+        h.lifecycle.requestQuit = async (...args) => {
+          const exited = new Promise((resolve) => child.once('exit', resolve))
+          const result = await requestQuit(...args)
+          await exited
+          h.lifecycle.writeRecord(retained)
+          return result
+        }
+        const result = await h.stop({ exitTimeoutMs: 300 })
+        assert.equal(result.ok, !successor, JSON.stringify(result))
+        if (successor) {
+          assert.equal(result.code, 'INSTANCE_REMAINS')
+          assert.deepEqual(h.lifecycle.readRecord(), retained)
+        } else assert.equal(h.lifecycle.readRecord(), null)
+      }
+    })
+    await test('stop 退出后 PID 身份未知或枚举失败仍 fail closed', async () => {
+      for (const unreadable of [false, true]) {
+        let h, oldPid
+        h = harness({
+          isAlive: (pid) => pid === oldPid || isProcessAlive(pid),
+          enumerate: () => oldPid && h.launched[0].exitCode !== null
+            ? unreadable ? { ok: false, error: 'mock denied after quit' } : { ok: true, processes: [{ pid: oldPid, commandLine: '' }] }
+            : { ok: true, processes: h.launched.map((child) => ({ pid: child.pid, commandLine: h.ownCommand })) },
+        })
+        assert.equal((await h.start()).started, true)
+        oldPid = h.launched[0].pid
+        const result = await h.stop({ exitTimeoutMs: 150 })
+        assert.equal(result.ok, false)
+        assert.equal(result.code, unreadable ? 'ENUMERATION_FAILED' : 'STOP_TIMEOUT')
+      }
+    })
     await test('不响应身份握手的活子进程不得盲杀或误报停止', async () => {
       const h = harness({ mode: 'never-ready' })
       assert.equal((await h.start({ startupTimeoutMs: 40 })).code, 'START_TIMEOUT')
@@ -473,19 +645,20 @@ if (process.argv[2] === '--fixture') {
     })
     for (const args of [['window', 'restart'], ['close'], ['restart-all']]) {
       await test('真实 CLI ' + args.join(' ') + ' 遇 RECORD_INVALID 非零退出且不关闭服务', async () => {
-        await withBrokenRecordFixture(async ({ runEntry, assertUntouched }) => {
+        await withBrokenRecordFixture(async ({ runEntry, assertUntouched, assertStartCancelled }) => {
           const result = await runEntry('cli.mjs', args)
           assert.equal(result.signal, null, result.stderr)
           assert.notEqual(result.code, 0, result.stdout + result.stderr)
           assert.match(result.stdout + result.stderr, /RECORD_INVALID|Invalid lifecycle record/)
           assert.doesNotMatch(result.stdout + result.stderr, /桌面浮层已关闭|插件已关闭|本次已关闭|服务都已停止|服务已停止|服务已关闭/)
           assertUntouched()
+          if (args[0] === 'close') assertStartCancelled()
         })
       })
     }
     for (const action of ['close', 'overlay_status']) {
       await test('真实 MCP ' + action + ' 遇 RECORD_INVALID 返回 isError 且不关闭服务', async () => {
-        await withBrokenRecordFixture(async ({ runEntry, assertUntouched }) => {
+        await withBrokenRecordFixture(async ({ runEntry, assertUntouched, assertStartCancelled }) => {
           const result = await runEntry('mcp-server.mjs', [], [
             { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'overlay-isolated-selftest', version: '1' } } },
             { jsonrpc: '2.0', method: 'notifications/initialized' },
@@ -501,6 +674,7 @@ if (process.argv[2] === '--fixture') {
           assert.match(text, /RECORD_INVALID|Invalid lifecycle record/)
           assert.doesNotMatch(text, /桌面浮层已关闭|插件已关闭|本次已关闭|服务都已停止|服务已停止|服务已关闭|桌面浮层：未运行/)
           assertUntouched()
+          if (action === 'close') assertStartCancelled()
         })
       })
     }

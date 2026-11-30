@@ -4153,6 +4153,7 @@ try {
   for (const [script, title] of [
     ['selftest-overlay.mjs', '浮层生命周期'],
     ['selftest-watch.mjs', '看门狗生命周期'],
+    ['selftest-start-intent.mjs', '启动取消'],
   ]) {
     const run = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'tools', script)], {
       encoding: 'utf8',
