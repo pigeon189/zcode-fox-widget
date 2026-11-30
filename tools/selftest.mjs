@@ -4149,6 +4149,32 @@ try {
     )
   }
 
+  // 生命周期回归独立运行：测试进程只使用自己的临时数据目录和受控实例。
+  for (const [script, title] of [
+    ['selftest-overlay.mjs', '浮层生命周期'],
+    ['selftest-watch.mjs', '看门狗生命周期'],
+  ]) {
+    const run = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'tools', script)], {
+      encoding: 'utf8',
+      timeout: 180000,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ZCODE_HOME: tmpHome,
+        ZCODE_DATA_BASE_DIR: tmpHome,
+        FOX_WATCH_STARTUP_DIR: path.join(tmpHome, 'lifecycle-startup'),
+        WHALE_DISABLE_UPDATE_CHECK: '1',
+        WHALE_DISABLE_VENDOR_FETCH: '1',
+      },
+    })
+    const m = new RegExp(title + '自检：(\\d+)/(\\d+) 通过').exec(String(run.stdout || ''))
+    check(
+      title + '回归全绿',
+      run.status === 0 && !!m && m[1] === m[2] && Number(m[2]) > 0,
+      m && run.status === 0 ? m[0] : (((run.stderr || '') + (run.stdout || '')).slice(-1000) || String(run.error || '无输出'))
+    )
+  }
+
   // 模型名 → 内置角色（「按模型自动换角色」）：ZCode 的模型标识是
   // `<provider>/<model>` 拼串，既有网关前缀也有套餐前缀，必须子串匹配
   {
@@ -6443,23 +6469,26 @@ try {
     // 事故：单例判定用插件名子串 `*zcode-fox-widget*`，而 WorkBuddy 版的浮层若从
     // worktree 启动，路径里正好含这个子串（...\Worktrees\zcode-fox-widget\main-<sha>\desktop）
     // → 我们把对方的浮层当重复实例杀掉（对方用 `fox-widget` 标记时是同一个坑的镜像）。
-    // 现在的判据是「命令行是否含本插件运行时的 electron dist 目录」。
+    // 判据同时核对完整运行时与已知 desktop 入口；同一运行时的其他程序不算浮层。
     // 完整证据链见仓库根 BUGREPORT-CROSS-LINE-OVERLAY-KILL.md。
     const markerDir = path.join(runtimePaths().runtimeDir, 'node_modules', 'electron', 'dist')
     const exe = path.join(markerDir, process.platform === 'win32' ? 'electron.exe' : 'electron')
-    const ownRuntime = exe
-    const ownCache = exe + ' C:\\Users\\u\\.zcode\\cli\\plugins\\cache\\zcode-fox-local\\zcode-fox-widget\\1.0.0\\desktop'
-    const ownRepo = exe + ' C:\\Users\\u\\.zcode\\cli\\plugins\\marketplaces\\zcode-fox-widget\\desktop'
+    const cacheEntry = path.join(tmpHome, 'cache', 'desktop')
+    const repoEntry = path.join(tmpHome, 'repo', 'desktop')
+    const entries = [cacheEntry, repoEntry]
+    const ownRuntime = '"' + exe + '"'
+    const ownCache = '"' + exe + '" "' + cacheEntry + '"'
+    const ownRepo = '"' + exe + '" "' + repoEntry + '"'
     // WorkBuddy 版的运行时在它自己的插件数据目录下，与我们的绝不相交
     const wbExe =
       'C:\\Users\\u\\.workbuddy\\plugins\\data\\fox-widget-fox-local\\desktop-runtime\\node_modules\\electron\\dist\\electron.exe'
     const wbCache = wbExe + ' C:\\Users\\u\\.workbuddy\\plugins\\cache\\fox-local\\fox-widget\\2.0.0\\desktop'
     const wbWorktree = wbExe + ' C:\\Users\\u\\WorkBuddy\\Worktrees\\zcode-fox-widget\\main-56fc9dd2\\desktop'
     check(
-      '浮层亲缘判定：认自己的运行时（仓库副本 / cache 快照都算同一个）',
-      isOwnOverlayCommandLine(ownRuntime) &&
-        isOwnOverlayCommandLine(ownCache) &&
-        isOwnOverlayCommandLine(ownRepo),
+      '浮层亲缘判定：同时核对运行时与入口（仓库副本 / cache 快照都算同一个）',
+      !isOwnOverlayCommandLine(ownRuntime, markerDir, entries) &&
+        isOwnOverlayCommandLine(ownCache, markerDir, entries) &&
+        isOwnOverlayCommandLine(ownRepo, markerDir, entries),
       markerDir
     )
     check(
@@ -6478,7 +6507,7 @@ try {
     )
     check(
       '浮层亲缘判定：Windows 忽略路径大小写，POSIX 保持大小写敏感',
-      isOwnOverlayCommandLine(exe.replace(/\\/g, '/').toUpperCase()) === (process.platform === 'win32'),
+      isOwnOverlayCommandLine(ownCache.replace(/\\/g, '/').toUpperCase(), markerDir, entries) === (process.platform === 'win32'),
       process.platform
     )
   }
@@ -6618,9 +6647,9 @@ try {
       check('watch 安装：写 Startup VBS', !!(a.ok && a.changed && fs.existsSync(a.file)), JSON.stringify(a))
       const b = installWatch({ startupDir: watchDir, nodeExe: 'C:\\Program Files\\node.exe', script: 'C:\\A B\\zcode-watch.mjs' })
       check('watch 安装：内容相同时不重复写', !!(b.ok && !b.changed), JSON.stringify(b))
-      const st = watchStatus({ startupDir: watchDir })
+      const st = await watchStatus({ startupDir: watchDir })
       check('watch 状态：识别到已安装', st.installed === true, JSON.stringify(st))
-      const u = uninstallWatch({ startupDir: watchDir, stopWatcher: false })
+      const u = await uninstallWatch({ startupDir: watchDir, stopWatcher: false })
       check('watch 卸载：删除 Startup VBS', !!(u.removed && !fs.existsSync(a.file)), JSON.stringify(u))
 
       const envFile = path.join(watchDir, 'runtime-env.json')

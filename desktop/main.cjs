@@ -18,6 +18,7 @@ const { evaluateBootState, readNewestLogTail } = require('./ui-ready.cjs')
 const { isUpdaterRunning, yieldPlan } = require('./update-guard.cjs')
 const { overlayWorkAreaBounds } = require('./window-bounds.cjs')
 const { shouldHideBeforeSwitch } = require('./display-follow.cjs')
+const { createLifecycle, newInstanceId, enumerateProcesses, commandLineArgs } = require('../lib/instance-lifecycle.cjs')
 
 const PORT = Number(process.env.WHALE_PORT) || 39321
 const TARGET_URL = 'http://127.0.0.1:' + PORT + '/'
@@ -27,6 +28,47 @@ const TARGET_URL = 'http://127.0.0.1:' + PORT + '/'
 // 表现是「让路时停不掉本机服务」「跟随 ZCode 主题失效」（审查 I2）。
 const ZCODE_HOME = process.env.ZCODE_HOME || path.join(os.homedir(), '.zcode')
 const DATA_DIR = process.env.WHALE_DATA_DIR || path.join(ZCODE_HOME, 'whale')
+const overlayLifecycle = createLifecycle({ dataDir: DATA_DIR, name: 'overlay' })
+let controlOwner = null
+let closingLifecycle = false
+
+async function claimLifecycle() {
+  const suppliedId = process.env.WHALE_OVERLAY_INSTANCE_ID
+  const record = { pid: process.pid, instanceId: suppliedId || newInstanceId(), port: PORT, startedAt: new Date().toISOString() }
+  if (suppliedId) {
+    if (!/^[a-f0-9]{64}$/.test(suppliedId)) throw new Error('Invalid overlay instance nonce')
+    // The parent publishes our PID after spawn. Wait until that reservation is
+    // complete; never race its atomic write with our own ready publication.
+    const deadline = Date.now() + 5000
+    for (;;) {
+      const pending = overlayLifecycle.readRecord()
+      if (!pending || pending.instanceId !== suppliedId || pending.state !== 'starting') throw new Error('Overlay launch reservation was replaced or removed')
+      if (pending.pid === process.pid) {
+        record.startedAt = pending.startedAt || record.startedAt
+        return overlayLifecycle.serve(record, { onQuit: () => app.quit() })
+      }
+      if (Date.now() >= deadline) throw new Error('Overlay launch reservation timed out')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+  // A direct Electron launch must participate in the same controller lock.
+  // Refuse even an unidentified main process sharing this runtime rather than
+  // overlap a legacy instance that has no authenticated control endpoint.
+  return overlayLifecycle.withLock(async () => {
+    const listed = enumerateProcesses()
+    if (!listed.ok) throw new Error('Cannot verify direct overlay launch: ' + listed.error)
+    const norm = (value) => process.platform === 'win32' ? value.replace(/\//g, '\\').toLowerCase() : value
+    const other = listed.processes.some((row) => {
+      const args = commandLineArgs(row.commandLine)
+      return row.pid !== process.pid && args.length && norm(args[0]) === norm(process.execPath) && !args.some((arg) => arg.startsWith('--type='))
+    })
+    if (other) throw new Error('Another Electron main process owns this runtime; use node lib/cli.mjs window start')
+    return overlayLifecycle.serve(record, { onQuit: () => app.quit() })
+  })
+}
+process.once('exit', () => {
+  try { controlOwner?.cleanup() } catch (err) { console.error('Overlay owner cleanup failed:', err.message) }
+})
 
 // 按压/松手音效走 HTMLAudio 播放。Electron 默认 autoplay 策略在部分环境会拦
 // 非手势起播（表现为「点击有时没声音」），显式放开（须在 app ready 前设置）。
@@ -1145,7 +1187,8 @@ function recreateWindow(reason) {
   recreating = false
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  controlOwner = await claimLifecycle()
   createWindow()
   screen.on('display-metrics-changed', (_event, _display, metrics) => {
     // 稍等一拍再动手，让系统先把显示器拓扑稳定下来
@@ -1161,6 +1204,27 @@ app.whenReady().then(() => {
       recreateWindow('display-metrics-changed ' + JSON.stringify(metrics || []))
     }, 500)
   })
+}).catch(async (err) => {
+  log('lifecycle-start-failed', err.message)
+  console.error('Overlay lifecycle startup failed:', err.message)
+  try { if (controlOwner) await controlOwner.close() } catch (closeError) { console.error(closeError.message) }
+  controlOwner = null
+  app.exit(1)
+})
+app.on('will-quit', (event) => {
+  if (!controlOwner || closingLifecycle) return
+  event.preventDefault()
+  closingLifecycle = true
+  // Cleanup precedes releasing the fixed endpoint. A replacement cannot publish
+  // a new record while this owner still has a chance to remove it.
+  controlOwner.close().then(() => {
+    controlOwner = null
+    app.quit()
+  }).catch((err) => {
+    log('lifecycle-close-failed', err.message)
+    console.error('Overlay lifecycle cleanup failed:', err.message)
+    app.exit(1)
+  })
 })
 app.on('window-all-closed', () => {
   // recreateWindow 会先 destroy 再 createWindow，中间窗口数为零——这一拍
@@ -1172,9 +1236,11 @@ app.on('before-quit', () => {
   app.isQuitting = true
   // 主题观测是「浮层活着时的现值」：退出就删掉，免得下次以旧充新
   // （读取端另有 24h TTL 兜底，见 lib/zcode-theme.mjs）
-  try {
-    fs.rmSync(ZCODE_THEME_OBS_FILE, { force: true })
-  } catch (err) {}
+  if (controlOwner && !closingLifecycle) {
+    try {
+      fs.rmSync(ZCODE_THEME_OBS_FILE, { force: true })
+    } catch (err) {}
+  }
   if (follower) {
     try {
       follower.kill()
