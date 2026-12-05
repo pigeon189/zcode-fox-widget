@@ -406,11 +406,14 @@ if (process.argv[2] === '--fixture') {
       const owner = await lifecycle.serve({ pid: process.pid, instanceId: newInstanceId() })
       const app = new EventEmitter(), fakeProcess = new EventEmitter(), ipcMain = new EventEmitter()
       let quits = 0
+      const exits = []
       app.commandLine = { appendSwitch() {} }
       app.whenReady = () => new Promise(() => {}) // no BrowserWindow or renderer is created
-      app.exit = (code) => assert.fail('Unexpected desktop exit: ' + code)
+      app.exit = (code) => { assert.equal(code, 0); exits.push(code) }
       app.quit = () => {
         quits++
+        // Real Electron may ignore a second quit after an async will-quit veto.
+        if (quits > 1) return
         app.emit('before-quit')
         app.emit('will-quit', { preventDefault() {} })
       }
@@ -425,8 +428,9 @@ if (process.argv[2] === '--fixture') {
         vm.runInContext(fs.readFileSync(main, 'utf8'), context, { filename: main })
         vm.runInContext('controlOwner = fixtureOwner', context)
         app.quit()
-        for (let i = 0; i < 100 && quits < 2; i++) await sleep(5)
-        assert.equal(quits, 2, 'will-quit must resume app.quit after closing the endpoint')
+        for (let i = 0; i < 100 && exits.length === 0; i++) await sleep(5)
+        assert.equal(exits.length, 1, 'will-quit must finish with app.exit after closing the endpoint')
+        assert.equal(quits, 1, 'do not depend on app.quit re-entering will-quit')
         assert.equal(lifecycle.readRecord()?.state, 'closing', 'Real desktop handler discarded identity before exit')
         assert.equal((await lifecycle.probe(owner.record)).ok, false)
         fakeProcess.emit('exit', 0)

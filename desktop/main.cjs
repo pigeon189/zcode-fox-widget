@@ -1218,7 +1218,9 @@ app.on('will-quit', (event) => {
   // Keep a closing identity after releasing the pipe and until actual process
   // exit. The exit handler only clears this owner's nonce, never a successor's.
   controlOwner.close({ retainRecord: true }).then(() => {
-    app.quit()
+    // will-quit was already vetoed; Electron may ignore another quit request.
+    // All async cleanup is complete, so finish directly and run exit cleanup.
+    app.exit(0)
   }).catch((err) => {
     log('lifecycle-close-failed', err.message)
     console.error('Overlay lifecycle cleanup failed:', err.message)
