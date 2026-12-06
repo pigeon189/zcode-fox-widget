@@ -2446,8 +2446,19 @@ function check(name, ok, detail) {
 }
 
 async function getJson(port, pathname) {
-  const res = await fetch('http://127.0.0.1:' + port + pathname, { signal: AbortSignal.timeout(3000) })
-  return res.json()
+  // undici 会把空闲连接留在池里；服务端默认 keepAliveTimeout 5s，长空窗（例如
+  // 中间跑完几套子自检）之后第一次请求可能复用到已被服务端关闭的连接，抛
+  // `TypeError: fetch failed`。与产品行为无关（健康检查同时仍是 200），重试一次
+  // 让 undici 换一条新连接即可；服务真挂了第二次会如实报错。
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await fetch('http://127.0.0.1:' + port + pathname, { signal: AbortSignal.timeout(3000) })
+      return res.json()
+    } catch (err) {
+      if (attempt >= 1) throw err
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  }
 }
 
 // CLI 文本出口（node lib/cli.mjs <args>）：v1.3.0 复审 N1 的回归面在这条路径上，
