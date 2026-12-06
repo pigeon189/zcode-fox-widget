@@ -2600,6 +2600,9 @@ function spawnServer() {
   return c
 }
 let child = spawnServer()
+// 诊断用：失败时要能报告「服务还在不在、日志末尾是什么」。port 声明在 try 外，
+// catch 才看得到（CI 上曾只在 detail 里看到日志开头，真正的退出原因被截掉）。
+let port = null
 
 try {
   console.log('🐳 挂件自检（临时 ZCODE_HOME=' + tmpHome + '）\n')
@@ -2615,7 +2618,7 @@ try {
       : 'port=' + PORT + ' exitCode=' + child.exitCode + ' log=' + childLog.slice(0, 400)
   )
   if (!health) throw new Error('服务未就绪')
-  const port = health.port
+  port = health.port
   // 凭据诊断需要令牌（审查 U2）：这个端口本机任意进程都能读，所以掩码 key / 候选凭据
   // 文件路径 / 状态文件路径只在带令牌时回；未鉴权只回 keySource。
   const serverInfo = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'))
@@ -6831,7 +6834,24 @@ try {
   }
   check('关闭后端口不再响应', !alive)
 } catch (err) {
-  check('自检过程未抛异常', false, String((err && err.message) || err) + (childLog ? ' | ' + childLog.slice(0, 300) : ''))
+  // 失败时把「服务是否还活着 + 日志末尾」一起报出来：CI 上真正的原因常在末尾，
+  // 只截开头会被启动横幅挡住（issue：fetch failed 却看不到任何服务错误）。
+  let probe = ''
+  if (port) {
+    try {
+      const res = await fetch('http://127.0.0.1:' + port + '/whale/health', { signal: AbortSignal.timeout(1500) })
+      probe = ' health=' + res.status
+    } catch (probeErr) {
+      probe = ' health-failed=' + String((probeErr && probeErr.message) || probeErr)
+    }
+  }
+  check(
+    '自检过程未抛异常',
+    false,
+    String((err && err.message) || err) +
+      ' | childExit=' + (child ? child.exitCode : '?') + ' port=' + port + probe +
+      ' | logTail=' + (childLog ? childLog.slice(-1500) : '(空)')
+  )
 } finally {
   try {
     child.kill()
