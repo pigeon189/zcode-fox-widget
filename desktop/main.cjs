@@ -55,7 +55,7 @@ async function claimLifecycle() {
   // Refuse even an unidentified main process sharing this runtime rather than
   // overlap a legacy instance that has no authenticated control endpoint.
   return overlayLifecycle.withLock(async () => {
-    const listed = enumerateProcesses()
+    const listed = enumerateProcesses({ names: [path.basename(process.execPath)] })
     if (!listed.ok) throw new Error('Cannot verify direct overlay launch: ' + listed.error)
     const norm = (value) => process.platform === 'win32' ? value.replace(/\//g, '\\').toLowerCase() : value
     const other = listed.processes.some((row) => {

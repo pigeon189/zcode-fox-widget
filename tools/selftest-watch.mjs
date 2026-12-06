@@ -429,6 +429,54 @@ try {
     assert.equal(fs.readFileSync(lockFile, 'utf8'), legacy)
   })
 
+  await test('旧版看门命令行核验：只认 node + 本插件 zcode-watch.mjs + --daemon', async () => {
+    const node = process.execPath
+    assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + entry + '" --daemon'), true)
+    assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + entry + '"'), false)
+    assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + path.join(path.dirname(entry), 'server.mjs') + '" --daemon'), false)
+    assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" -e "setTimeout(()=>{},1e9)" --daemon'), false)
+    assert.equal(watch.looksLikeLegacyWatcher('"C:\\other-node\\node.exe" "' + entry + '" --daemon'), true)
+    assert.equal(watch.looksLikeLegacyWatcher('"C:\\app.exe" "' + entry + '" --daemon'), false)
+  })
+
+  await test('旧版看门进程（活）经命令行核验后自动退出并归档迁移', async () => {
+    const dir = path.dirname(lockFile)
+    // 本用例会留下归档备份；后面「死 PID 锁」用例按目录里第一个 .bak 取内容，
+    // 不清掉这里新增的文件会让它取错备份（测试间的隐式耦合）。
+    const before = new Set(fs.readdirSync(dir))
+    try {
+      const fakeScript = path.join(scripts, 'legacy-watch.mjs')
+      fs.writeFileSync(fakeScript, 'setTimeout(() => {}, 600000)\n')
+      const legacyChild = child([fakeScript, '--daemon'])
+      await until(() => legacyChild.pid && !legacyChild.spawnError, 5000)
+      const text = JSON.stringify({ pid: legacyChild.pid, at: Date.now() - 1000 })
+      fs.writeFileSync(lockFile, text)
+      assert.equal(await watch.retireLegacyWatchRecord(JSON.parse(text), { script: fakeScript }), true)
+      await waitExit(legacyChild, 5000)
+      assert.equal(fs.existsSync(lockFile), false)
+      const backups = fs.readdirSync(dir).filter((name) => name.includes('.legacy-') && name.endsWith('.bak'))
+      assert.ok(backups.length >= 1, '迁移前的旧记录必须留备份')
+    } finally {
+      for (const name of fs.readdirSync(dir)) {
+        if (before.has(name)) continue
+        try { fs.rmSync(path.join(dir, name), { force: true }) } catch (err) {}
+      }
+    }
+  })
+
+  await test('旧版看门核验不通过（node -e / 其他脚本）绝不结束进程或删锁', async () => {
+    const other = child(['-e', 'setTimeout(() => {}, 600000)'])
+    await until(() => other.pid && !other.spawnError, 5000)
+    const text = JSON.stringify({ pid: other.pid, at: Date.now() })
+    fs.writeFileSync(lockFile, text)
+    assert.equal(await watch.retireLegacyWatchRecord(JSON.parse(text), { script: entry }), false)
+    assert.equal(fs.existsSync(lockFile), true)
+    assert.equal(other.exitCode, null)
+    other.kill()
+    await waitExit(other, 5000)
+    fs.unlinkSync(lockFile)
+  })
+
   await test('stopWatcher=false 只撤 Startup，不停止实例也不改旧版锁', async () => {
     const text = JSON.stringify({ pid: process.pid })
     fs.writeFileSync(lockFile, text)
