@@ -247,6 +247,12 @@ const server = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'lib', 'server.mj
     ...process.env,
     ZCODE_HOME: tmpHome,
     ZCODE_DATA_BASE_DIR: tmpHome,
+    // 用户目录与 Windows Startup 也隔离；不继承真实 provider 凭据。
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    APPDATA: path.join(tmpHome, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(tmpHome, 'AppData', 'Local'),
+    ...Object.fromEntries(Object.keys(process.env).filter((k) => /(?:API_KEY|ACCESS_KEY|SECRET|TOKEN|CREDENTIAL)/i.test(k)).map((k) => [k, ''])),
     // CommandCode 额度读取隔离：指向空目录，绝不读真实反代凭据、绝不真出网
     CMDGO_DIR: path.join(tmpHome, 'cmdgo-empty'),
     // 版本自检会向镜像发真实请求：冒烟环境关掉，更新面板改用 fetch 桩驱动
@@ -276,6 +282,10 @@ try {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
       '--mute-audio',
       '--window-size=900,700',
       '--user-data-dir=' + tmpProfile,
@@ -325,6 +335,10 @@ try {
     30000
   )
   check('挂件前端完成初始化', !!booted, booted ? '' : '等待 30s 仍无 .zcwv-hint')
+  if (!booted) {
+    const bootDetail = await cdp.eval("({url:location.href,title:document.title,body:document.body&&document.body.innerText.slice(0,500),scripts:[].map.call(document.scripts,function(s){return s.src})})")
+    throw new Error('初始化失败：' + JSON.stringify({ page: bootDetail, exceptions: cdp.exceptions, server: serverLog.slice(-1000) }))
+  }
 
   // ① 套餐轮次气泡（v1.4.0 余额口径）：GLM-4.7-Flash 免费（billable=false）+
   //    account:zai-start-plan（套餐行），120k/1M 配额 = 12%——主数字显示「消耗
@@ -2893,16 +2907,17 @@ try {
   //   - rua 动图只给大肥鱼和小克，其他角色出厂队列是「峰谷 / 随机」二选一；
   //   - 大肥鱼池里包含新增的三条台词。
   // 走真实编辑器：按角色重载后打开「按压泡泡设置」，读变体卡数量与随机语句表。
-  const readDefaultQueueByRole = async (roleId) => {
-    // 直接改 size.json 的角色再重载：验证「重载后按当前角色烤出厂队列」这条真实路径，
-    // 不依赖角色下拉的 UI 状态（下拉/编辑器互相遮挡，容易测成假失败）。
-    await fetch('http://127.0.0.1:' + PORT + '/whale/size.json', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scale: 1.5, roleId }),
-    })
-    await cdp.send('Page.reload')
-    await new Promise((r) => setTimeout(r, 2500))
+  const readDefaultQueueByRole = async (roleId, reload = true) => {
+    // reload=false 读刚刚改模板后的真实队列，防止刷新掩盖同角色未重建的缺陷。
+    if (reload) {
+      await fetch('http://127.0.0.1:' + PORT + '/whale/size.json', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scale: 1.5, roleId }),
+      })
+      await cdp.send('Page.reload')
+      await new Promise((r) => setTimeout(r, 2500))
+    }
     await cdp.eval(
       "(function(){var m=document.querySelector('.zcwv-menu');if(m&&m.classList.contains('zcwv-menu-open'))return true;" +
         "var b=document.querySelector('.zcwv-menu-btn');if(b){b.click();return true}return false})()"
@@ -2951,6 +2966,169 @@ try {
       whaleQ.lines.some((t) => t.indexOf('斩杀线') !== -1),
     JSON.stringify({ info: whaleQ.info, lines: whaleQ.lines.slice(-6) })
   )
+  await cdp.send('Page.reload')
+  await new Promise((r) => setTimeout(r, 1500))
+
+  // 导入角色台词模板：仅用 1px fixture，不读取真实用户资源。
+  const quoteApi = async (route, body, method = 'POST') => {
+    const response = await fetch('http://127.0.0.1:' + PORT + '/whale/' + route + '.json', {
+      method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error('台词测试 ' + route + ' HTTP ' + response.status + ': ' + JSON.stringify(payload))
+    return payload
+  }
+  const quoteFixture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const qa = await quoteApi('role-upload', { name: '台词导入甲', dataUrl: quoteFixture })
+  const qb = await quoteApi('role-upload', { name: '<b>台词导入乙</b>', dataUrl: quoteFixture })
+  await quoteApi('size', { scale: 1.5, roleId: qa.id, autoRole: false }, 'PUT')
+  await quoteApi('role-delete', { id: 'fox' }) // 隐藏角色仍须可用作台词模板
+  await cdp.send('Page.reload')
+  await new Promise((r) => setTimeout(r, 2000))
+  const dismissQuoteUi = async () => cdp.eval("document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'}));localStorage.removeItem('zcw-bubble-draft');true")
+  const openQuoteStyles = async (name) => {
+    await dismissQuoteUi()
+    await cdp.eval("if(!document.querySelector('.zcwv-menu-open'))document.querySelector('.zcwv-menu-btn').click();true")
+    return cdp.eval("(function(){document.querySelector('[title^=\"选择形象\"]').click();var rows=document.querySelectorAll('.zcwv-role-row');" +
+      "for(var i=0;i<rows.length;i++){var p=rows[i].querySelector('.zcwv-role-pick');if(p&&p.textContent===" + JSON.stringify(name) +
+      "){var b=rows[i].querySelector('.zcwv-role-quotes');if(b){b.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'}));b.click();return !!document.querySelector('.zcwv-quotepop')}}}return false})()")
+  }
+  const chooseQuoteStyle = async (name, id) => {
+    const opened = await openQuoteStyles(name)
+    const clicked = opened && await cdp.eval("(function(){var b=document.querySelector('.zcwv-quotepop [data-quote-role-id=\"" + id + "\"]');if(!b)return false;b.click();return true})()")
+    await new Promise((r) => setTimeout(r, 700))
+    return !!clicked
+  }
+  const quoteVisual = () => cdp.eval("(function(){var i=document.querySelector('img[src*=\"image.png\"]');return {src:i.src,ink:getComputedStyle(document.documentElement).getPropertyValue('--zcw-role-ink'),auto:[].filter.call(document.querySelectorAll('.zcwv-menu-row'),function(r){return r.textContent.indexOf('按模型换角色')!==-1}).map(function(r){return r.querySelector('input').checked}),selects:[].map.call(document.querySelectorAll('select'),function(s){return s.value})}})()")
+  await dismissQuoteUi()
+  const quoteBefore = await quoteVisual()
+  const quoteStateBefore = await quoteApi('size', undefined, 'GET')
+  const quoteStateBytesBefore = fs.readFileSync(path.join(dataDir, 'widget-state.json'), 'utf8')
+  await cdp.eval("(function(){var f=window.fetch;window.__quoteStateWrites=0;window.fetch=function(u,o){if(String(u).indexOf('/whale/size.json')!==-1&&o&&o.method==='PUT')window.__quoteStateWrites++;return f.apply(this,arguments)}})()")
+  const hasQuoteEntry = await openQuoteStyles('台词导入甲')
+  check('导入行提供台词图标入口并打开侧边二级浮层', hasQuoteEntry)
+  if (hasQuoteEntry) {
+    await cdp.eval("document.querySelector('.zcwv-quotepop [data-quote-role-id]').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'}));true")
+    const panel = await cdp.eval("(function(){var p=document.querySelector('.zcwv-quotepop');return p?{n:p.querySelectorAll('[data-quote-role-id]').length,fox:!!p.querySelector('[data-quote-role-id=fox]'),rolesOpen:!!document.querySelector('.zcwv-roles.zcwv-roles-open'),head:p.textContent,html:!!p.querySelector('b')}:{} })()")
+    check('台词二级浮层：六模板无恢复默认，隐藏内置可选，选择形象保持打开', panel.n === 6 && panel.fox && panel.rolesOpen && !panel.html, JSON.stringify(panel))
+    // 气泡配色与台词模板：toggle 关闭、点角色列表空白关闭、两者互斥
+    const popBehaviors = await cdp.eval(`(function(){
+      var row = [].find.call(document.querySelectorAll('.zcwv-role-row'), function(r){ var p=r.querySelector('.zcwv-role-pick'); return p && p.textContent==='台词导入甲' });
+      var qBtn = row.querySelector('[data-quote-trigger]');
+      var iBtn = row.querySelector('[data-ink-trigger]');
+      // 1. 再点台词按钮关闭台词浮层，角色列表仍在
+      qBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); qBtn.click();
+      var qToggleOff = !document.querySelector('.zcwv-quotepop') && !!document.querySelector('.zcwv-roles.zcwv-roles-open');
+      // 2. 打开气泡配色，再点自身关闭
+      iBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); iBtn.click();
+      var iOpened = !!document.querySelector('.zcwv-inkpop');
+      iBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); iBtn.click();
+      var iToggleOff = !document.querySelector('.zcwv-inkpop') && !!document.querySelector('.zcwv-roles.zcwv-roles-open');
+      // 3. 打开气泡配色，点角色列表标题空白处关闭气泡配色且角色列表仍在
+      iBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); iBtn.click();
+      document.querySelector('.zcwv-roles-head').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'}));
+      var iOutsideOff = !document.querySelector('.zcwv-inkpop') && !!document.querySelector('.zcwv-roles.zcwv-roles-open');
+      // 4. 互斥：打开气泡配色再点台词按钮，配色关、台词开
+      iBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); iBtn.click();
+      qBtn.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse'})); qBtn.click();
+      var mutexOk = !document.querySelector('.zcwv-inkpop') && !!document.querySelector('.zcwv-quotepop') && !!document.querySelector('.zcwv-roles.zcwv-roles-open');
+      return { qToggleOff: qToggleOff, iOpened: iOpened, iToggleOff: iToggleOff, iOutsideOff: iOutsideOff, mutexOk: mutexOk };
+    })()`)
+    check('气泡配色与台词二级浮层：再点关闭、点角色列表空白关闭、互斥且保留选择形象', popBehaviors.qToggleOff && popBehaviors.iOpened && popBehaviors.iToggleOff && popBehaviors.iOutsideOff && popBehaviors.mutexOk, JSON.stringify(popBehaviors))
+    await chooseQuoteStyle('台词导入甲', 'xiaoke')
+    const qaNow = await readDefaultQueueByRole(qa.id, false)
+    check('同一导入角色改模板立即重建队列，小克模板不授予 rua 资格', qaNow.info?.badges === 2 && qaNow.lines.includes(XIAOKE_ONLY[0]), JSON.stringify(qaNow))
+    await dismissQuoteUi()
+    const quoteAfter = await quoteVisual()
+    const quoteStateAfter = await quoteApi('size', undefined, 'GET')
+    check('只改台词，不改图片 URL、配色、autoRole 或音效设置', JSON.stringify(quoteBefore) === JSON.stringify(quoteAfter) && ['roleId', 'autoRole', 'sound', 'soundSet', 'vol', 'inkOverrides'].every((k) => JSON.stringify(quoteStateBefore[k]) === JSON.stringify(quoteStateAfter[k])) && fs.readFileSync(path.join(dataDir, 'widget-state.json'), 'utf8') === quoteStateBytesBefore, JSON.stringify({ before: quoteBefore, after: quoteAfter, soundBefore: { sound: quoteStateBefore.sound, set: quoteStateBefore.soundSet, vol: quoteStateBefore.vol }, soundAfter: { sound: quoteStateAfter.sound, set: quoteStateAfter.soundSet, vol: quoteStateAfter.vol }, stateBytesUnchanged: fs.readFileSync(path.join(dataDir, 'widget-state.json'), 'utf8') === quoteStateBytesBefore }))
+    check('模板保存不调用 saveConfig / PUT size', await cdp.eval('window.__quoteStateWrites===0'))
+    await chooseQuoteStyle('<b>台词导入乙</b>', 'fox')
+    const savedQuotes = await quoteApi('roles', undefined, 'GET')
+    check('两份导入角色各自保存模板，隐藏 fox 在 quoteRoles 中', savedQuotes.roles.find((r) => r.id === qa.id)?.quoteRoleId === 'xiaoke' && savedQuotes.roles.find((r) => r.id === qb.id)?.quoteRoleId === 'fox' && savedQuotes.quoteRoles?.length === 6 && savedQuotes.quoteRoles.some((r) => r.id === 'fox'), JSON.stringify(savedQuotes.quoteRoles))
+    const delayedRoles = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "(function(){var f=window.fetch;window.fetch=function(u,o){var p=f.apply(this,arguments);if(String(u).indexOf('/whale/roles.json')!==-1)return p.then(function(r){return new Promise(function(resolve){setTimeout(function(){resolve(r)},1100)})});return p}})()" })
+    const qaReload = await readDefaultQueueByRole(qa.id)
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: delayedRoles.identifier })
+    check('刷新且 roles 晚于 state：导入甲仍使用独立小克台词，无 rua', qaReload.lines.includes(XIAOKE_ONLY[0]) && qaReload.info?.badges === 2, JSON.stringify(qaReload))
+    for (const invalidStyle of [undefined, 'constructor', { id: 'fox' }]) {
+      const patch = invalidStyle === undefined ? 'delete r.quoteRoleId' : 'r.quoteRoleId=' + JSON.stringify(invalidStyle)
+      const fallbackScript = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "(function(){var f=window.fetch;window.fetch=function(u,o){var p=f.apply(this,arguments);if(String(u).indexOf('/whale/roles.json')!==-1)return p.then(function(r){return r.json()}).then(function(d){d.roles.forEach(function(r){if(r.id===" + JSON.stringify(qa.id) + "){" + patch + "}});return new Response(JSON.stringify(d),{headers:{'Content-Type':'application/json'}})});return p}})()" })
+      const fallbackQ = await readDefaultQueueByRole(qa.id)
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: fallbackScript.identifier })
+      check('前端缺失/非法 quoteRoleId 回落 whale，导入形象仍无 rua：' + JSON.stringify(invalidStyle), fallbackQ.info?.badges === 2 && JSON.stringify(fallbackQ.lines) === JSON.stringify(whaleQ.lines), JSON.stringify(fallbackQ))
+      await dismissQuoteUi()
+    }
+    const qbReload = await readDefaultQueueByRole(qb.id)
+    check('切换真实角色后导入乙使用独立 fox 模板', qbReload.info?.badges === 2 && qbReload.lines.length >= 3 && !qbReload.lines.includes(XIAOKE_ONLY[0]), JSON.stringify(qbReload))
+    await dismissQuoteUi()
+    await openQuoteStyles('<b>台词导入乙</b>')
+    check('导入角色名按纯文本展示，不注入 HTML', await cdp.eval("(function(){var p=document.querySelector('.zcwv-quotepop');return p.textContent.indexOf('<b>台词导入乙</b>')!==-1&&!p.querySelector('b')})()"))
+    // 通用下拉打开时连带关闭角色列表与台词浮层；点外面也须收起。
+    await cdp.eval("document.querySelector('[title^=\"选择主题\"]').click();true")
+    check('主题下拉打开时台词浮层关闭', await cdp.eval("!document.querySelector('.zcwv-quotepop')&&document.querySelectorAll('.zcwv-roles-open').length===1"))
+    await openQuoteStyles('台词导入甲')
+    await cdp.eval("document.querySelector('[title^=\"选择形象\"]').click();true")
+    check('收起角色列表时台词浮层联动关闭', await cdp.eval("!document.querySelector('.zcwv-quotepop')&&!document.querySelector('.zcwv-roles.zcwv-roles-open')"))
+    await openQuoteStyles('台词导入甲')
+    await dismissQuoteUi()
+    check('点外面关闭台词浮层', await cdp.eval("!document.querySelector('.zcwv-quotepop')"))
+    // 服务端 selected 可能早于当前手动选择：故意延迟 style POST，并注入旧 selected。
+    await quoteApi('size', { scale: 1.5, roleId: qa.id, autoRole: false }, 'PUT')
+    await cdp.send('Page.reload')
+    await new Promise((r) => setTimeout(r, 1800))
+    await cdp.eval("(function(){var f=window.fetch;window.fetch=function(u,o){var p=f.apply(this,arguments);if(String(u).indexOf('/whale/role-quote-style.json')!==-1)return p.then(function(r){return r.json()}).then(function(d){d.selected=" + JSON.stringify(qa.id) + ";return new Promise(function(resolve){window.__releaseQuoteStyle=function(){resolve(new Response(JSON.stringify(d),{headers:{'Content-Type':'application/json'}}))}})});return p}})()")
+    await chooseQuoteStyle('台词导入甲', 'gemini')
+    await cdp.eval("(function(){if(!document.querySelector('.zcwv-roles.zcwv-roles-open'))document.querySelector('[title^=\"选择形象\"]').click();var rows=document.querySelectorAll('.zcwv-role-row');for(var i=0;i<rows.length;i++){var p=rows[i].querySelector('.zcwv-role-pick');if(p&&p.textContent==='<b>台词导入乙</b>'){p.click();break}}return true})()")
+    await new Promise((r) => setTimeout(r, 500))
+    const raceBefore = await quoteVisual()
+    await pollEval(cdp, "!!window.__releaseQuoteStyle", 3000)
+    await cdp.eval('window.__releaseQuoteStyle();true')
+    await new Promise((r) => setTimeout(r, 600))
+    const raceAfter = await quoteVisual()
+    check('延迟模板响应忽略旧 selected，不换图、不反写真实选择', JSON.stringify(raceBefore) === JSON.stringify(raceAfter) && (await quoteApi('size', undefined, 'GET')).roleId === qb.id, JSON.stringify({ raceBefore, raceAfter }))
+    // >=3 行且全属于同一个 builtin 包是历史识别边界；2 行和带手写行的不重烤。
+    // 这不承诺区分用户有意复制的整套 builtin；不增加持久化 schema。
+    const baked = { v: 2, tapAdvance: true, steps: [{ modules: [{ type: 'rand', lines: XIAOKE_ONLY, size: 'A' }] }] }
+    await quoteApi('size', { scale: 1.5, roleId: qa.id, autoRole: false }, 'PUT')
+    await quoteApi('bubble-content', baked)
+    const bakedBytes = fs.readFileSync(path.join(dataDir, 'bubble-content.json'), 'utf8')
+    const bakedMtime = fs.statSync(path.join(dataDir, 'bubble-content.json')).mtimeMs
+    await cdp.send('Page.reload')
+    await new Promise((r) => setTimeout(r, 1600))
+    await chooseQuoteStyle('台词导入甲', 'fox')
+    await dismissQuoteUi()
+    await clickWhale()
+    const readQuoteText = () => cdp.eval("[].map.call(document.querySelectorAll('.zcwv-label,.zcwv-amount,.zcwv-hint'),function(n){return n.textContent}).join('\\n')")
+    const rebakedImport = await readQuoteText()
+    check('三行 builtin 启发式：导入角色换模板后重烤历史配置', !XIAOKE_ONLY.some((t) => rebakedImport.includes(t)) && qbReload.lines.some((t) => rebakedImport.includes(t)), rebakedImport)
+    check('模板保存不写 bubble-content 用户配置（原文件字节不变）', fs.readFileSync(path.join(dataDir, 'bubble-content.json'), 'utf8') === bakedBytes && fs.statSync(path.join(dataDir, 'bubble-content.json')).mtimeMs === bakedMtime && JSON.stringify((await quoteApi('bubble-content', undefined, 'GET')).steps) === JSON.stringify(baked.steps))
+    for (const lines of [XIAOKE_ONLY.slice(0, 2), [...XIAOKE_ONLY, 'customrand 手写台词']]) {
+      await quoteApi('bubble-content', { v: 2, steps: [{ modules: [{ type: 'rand', lines, size: 'A' }] }] })
+      await cdp.send('Page.reload')
+      await new Promise((r) => setTimeout(r, 1600))
+      await chooseQuoteStyle('台词导入甲', lines.length === 2 ? 'gemini' : 'fox')
+      await dismissQuoteUi()
+      const seen = []
+      for (let i = 0; i < 8; i++) {
+        await clickWhale()
+        seen.push(await readQuoteText())
+        await cdp.eval("document.querySelector('.zcwv-bubble').click();true")
+      }
+      check(lines.length === 2 ? '两行 builtin 不满足 >=3 启发式，保留原文' : '混有非 builtin 的 customrand 台词池整组保留', seen.every((s) => lines.some((t) => s.includes(t))), JSON.stringify(seen))
+    }
+    await openQuoteStyles('台词导入甲')
+    await cdp.eval("document.querySelector('.zcwv-quotepop [data-quote-role-id=\"whale\"]').click();true")
+    await new Promise((r) => setTimeout(r, 600))
+    check('切回大肥鱼模板保存为 whale', (await quoteApi('roles', undefined, 'GET')).roles.find((r) => r.id === qa.id)?.quoteRoleId === 'whale')
+  }
+  // 只清理隔离 fixture 数据，给后续用例恢复默认队列与内置角色。
+  await dismissQuoteUi()
+  await quoteApi('bubble-content', { v: 2, steps: [] })
+  await quoteApi('role-delete', { id: qa.id })
+  await quoteApi('role-delete', { id: qb.id })
+  const quoteIndex = JSON.parse(fs.readFileSync(path.join(dataDir, 'roles.json'), 'utf8'))
+  quoteIndex.hiddenBuiltins = []
+  fs.writeFileSync(path.join(dataDir, 'roles.json'), JSON.stringify(quoteIndex))
   await cdp.send('Page.reload')
   await new Promise((r) => setTimeout(r, 1500))
 

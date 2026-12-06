@@ -5076,6 +5076,79 @@ try {
   })
   const upBigBody = await upBigRes.json()
   check('超过 8KB 的角色上传成功', upBigRes.ok && upBigBody.ok === true, JSON.stringify(upBigBody))
+
+  // 导入角色的台词模板只存在 roles.json，不改变立绘或 widget-state / 自定义泡泡。
+  const quotePath = '/whale/role-quote-style.json'
+  const quotePost = async (body, headers = {}) => {
+    const res = await fetch('http://127.0.0.1:' + port + quotePath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:' + port, ...headers },
+      body: JSON.stringify(body),
+    })
+    return { status: res.status, body: await res.json().catch(() => ({})) }
+  }
+  const rolesFile = path.join(dataDir, 'roles.json')
+  const readRoleIndex = () => JSON.parse(fs.readFileSync(rolesFile, 'utf8'))
+  const importedQuote = (body, id) => (body.roles || []).find((r) => r.id === id)?.quoteRoleId
+  {
+    const idx = readRoleIndex()
+    check('台词模板：上传默认 whale 并持久化', [upBody.id, upBigBody.id].every((id) => idx.roles.find((r) => r.id === id)?.quoteRoleId === 'whale'))
+    const initial = await getJson(port, '/whale/roles.json')
+    check('台词模板：GET 提供全部内置模板 id/name', JSON.stringify(initial.quoteRoles) === JSON.stringify(BUILTIN_ROLES.map(({ id, name }) => ({ id, name }))))
+    // 仅改临时 fixture，旧记录缺失或非法值只在读取时回落，不应自动修复磁盘。
+    const original = fs.readFileSync(rolesFile)
+    try {
+      for (const value of [undefined, '', 'unknown', 'xiaohuniang', null, 7, {}, ['fox']]) {
+        const legacy = JSON.parse(original)
+        const entry = legacy.roles.find((r) => r.id === upBody.id)
+        if (value === undefined) delete entry.quoteRoleId
+        else entry.quoteRoleId = value
+        const fixture = JSON.stringify(legacy, null, 2)
+        fs.writeFileSync(rolesFile, fixture)
+        const listed = await getJson(port, '/whale/roles.json')
+        check('台词模板：旧值 ' + JSON.stringify(value) + ' GET 回落但不写盘', importedQuote(listed, upBody.id) === 'whale' && fs.readFileSync(rolesFile, 'utf8') === fixture)
+      }
+    } finally {
+      fs.writeFileSync(rolesFile, original)
+    }
+    const protectedFiles = ['config.json', 'widget-state.json', 'bubble-content.json', 'bubble-templates.json', 'bubble-imgs.json', 'sounds.json'].filter((name) => fs.existsSync(path.join(dataDir, name)))
+    const protectedBytes = protectedFiles.map((name) => [name, fs.readFileSync(path.join(dataDir, name))])
+    const imageBytes = readRoleIndex().roles.map((r) => [r.file, fs.readFileSync(path.join(dataDir, 'roles', r.file))])
+    for (const quoteRoleId of ['whale', 'fox', 'gpt', 'kimi', 'xiaoke', 'gemini']) {
+      const result = await quotePost({ id: upBody.id, quoteRoleId })
+      check('台词模板：同源 POST 接受 ' + quoteRoleId, result.status === 200 && result.body.ok === true && importedQuote(result.body, upBody.id) === quoteRoleId)
+    }
+    await quotePost({ id: upBody.id, quoteRoleId: 'gpt' })
+    const second = await quotePost({ id: upBigBody.id, quoteRoleId: 'kimi' })
+    const refreshed = await getJson(port, '/whale/roles.json')
+    const disk = readRoleIndex()
+    check('台词模板：两个导入角色独立且刷新/磁盘保持', second.status === 200 && [second.body, refreshed, disk].every((body) => importedQuote(body, upBody.id) === 'gpt' && importedQuote(body, upBigBody.id) === 'kimi'))
+    check('台词模板：仅配置变动，不改图片或其他 JSON 配置', imageBytes.every(([file, bytes]) => fs.readFileSync(path.join(dataDir, 'roles', file)).equals(bytes)) && protectedBytes.every(([name, bytes]) => fs.readFileSync(path.join(dataDir, name)).equals(bytes)))
+    const beforeInvalid = fs.readFileSync(rolesFile)
+    const invalidBodies = [
+      ...[undefined, '', 'unknown', 'xiaohuniang', null, 0, {}, ['fox'], ' FOX '].map((quoteRoleId) => ({ id: upBody.id, quoteRoleId })),
+      ...['', '__missing__', ...BUILTIN_ROLES.map((r) => r.id)].map((id) => ({ id, quoteRoleId: 'fox' })),
+      {}, null, { quoteRoleId: 'fox' },
+    ]
+    for (const body of invalidBodies) {
+      const rejected = await quotePost(body)
+      check('台词模板：非法提交拒绝且不改索引 ' + JSON.stringify(body), rejected.status === 400 && rejected.body.ok === false && fs.readFileSync(rolesFile).equals(beforeInvalid))
+    }
+    for (const [headers, status] of [
+      [{ Origin: 'http://evil.example' }, 403],
+      [{ Origin: 'null' }, 403],
+      [{ 'Content-Type': 'text/plain' }, 415],
+      [{ Host: 'evil.example:' + port }, 403],
+    ]) {
+      const denied = await rawRequest('POST', quotePath, { 'Content-Type': 'application/json', ...headers }, JSON.stringify({ id: upBody.id, quoteRoleId: 'fox' }))
+      check('台词模板：沿用 Host/Origin/JSON 守卫 ' + JSON.stringify(headers), denied.status === status && fs.readFileSync(rolesFile).equals(beforeInvalid))
+    }
+    const malformed = await rawRequest('POST', quotePath, { 'content-type': 'application/json' }, '{')
+    check('台词模板：损坏 JSON 拒绝写入', malformed.status === 400 && fs.readFileSync(rolesFile).equals(beforeInvalid))
+    const readOnly = await rawRequest('GET', quotePath)
+    check('台词模板：GET 不执行写入', readOnly.status !== 200 && fs.readFileSync(rolesFile).equals(beforeInvalid))
+    check('台词模板：非法提交不改图片', imageBytes.every(([file, bytes]) => fs.readFileSync(path.join(dataDir, 'roles', file)).equals(bytes)))
+  }
   const imgRes = await fetch('http://127.0.0.1:' + port + '/whale/image.png')
   check('启用角色后 image.png 仍可用', imgRes.ok && (imgRes.headers.get('content-type') || '').indexOf('image/png') === 0, 'HTTP ' + imgRes.status)
   await fetch('http://127.0.0.1:' + port + '/whale/size.json', {
@@ -5125,6 +5198,7 @@ try {
   const rnBody = await rnRes.json()
   const rnHit = rnBody.roles ? rnBody.roles.find((r) => r && r.id === upBody.id) : null
   check('导入角色改名成功', rnRes.ok && rnBody.ok === true && !!rnHit && rnHit.name === '改过名的鲸鱼', JSON.stringify(rnHit))
+  check('台词模板：改名保留已有配置和其他导入角色', rnHit?.quoteRoleId === 'gpt' && importedQuote(rnBody, upBigBody.id) === 'kimi' && readRoleIndex().roles.find((r) => r.id === upBody.id)?.quoteRoleId === 'gpt')
   const rnBuiltin = await fetch('http://127.0.0.1:' + port + '/whale/role-rename.json', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -5140,6 +5214,8 @@ try {
     body: JSON.stringify({ name: '待删除', dataUrl: tinyPng }),
   })
   const delUpBody = await delUp.json()
+  await quotePost({ id: delUpBody.id, quoteRoleId: 'gemini' })
+  const deletedEntry = readRoleIndex().roles.find((r) => r.id === delUpBody.id)
   const beforeDel = await getJson(port, '/whale/roles.json')
   const delRes = await fetch('http://127.0.0.1:' + port + '/whale/role-delete.json', {
     method: 'POST',
@@ -5157,6 +5233,9 @@ try {
       afterIds.length === beforeDel.roles.length - 1,
     JSON.stringify({ selected: delBody.selected, n: afterIds.length })
   )
+  check('台词模板：删除移除整条记录及图片且不影响其他角色', deletedEntry?.quoteRoleId === 'gemini' && !readRoleIndex().roles.some((r) => r.id === delUpBody.id) && !fs.existsSync(path.join(dataDir, 'roles', deletedEntry.file)) && importedQuote(delBody, upBody.id) === 'gpt' && importedQuote(delBody, upBigBody.id) === 'kimi')
+  const deletedQuoteWrite = await quotePost({ id: delUpBody.id, quoteRoleId: 'fox' })
+  check('台词模板：删除后不能复活记录', deletedQuoteWrite.status === 400 && !readRoleIndex().roles.some((r) => r.id === delUpBody.id))
   const delImgRes = await fetch('http://127.0.0.1:' + port + '/whale/image.png')
   check('删除当前形象后 image.png 仍可用（回落默认图）', delImgRes.ok, 'HTTP ' + delImgRes.status)
   // v1.6.0：内置形象也可以删（包内素材删不掉文件，改为记进 roles.json 的
@@ -5173,6 +5252,9 @@ try {
     delBuiltin.ok && delBuiltinBody.ok === true && builtinIds.indexOf('whale') === -1 && builtinIds.indexOf('fox') !== -1,
     JSON.stringify({ selected: delBuiltinBody.selected, builtins: builtinIds })
   )
+  const hiddenTemplate = await quotePost({ id: upBody.id, quoteRoleId: 'whale' })
+  const hiddenRefresh = await getJson(port, '/whale/roles.json')
+  check('台词模板：隐藏 builtin 后仍有完整标签且可选作模板', [delBuiltinBody, hiddenTemplate.body, hiddenRefresh].every((body) => JSON.stringify(body.quoteRoles) === JSON.stringify(BUILTIN_ROLES.map(({ id, name }) => ({ id, name })))) && hiddenTemplate.status === 200 && importedQuote(hiddenRefresh, upBody.id) === 'whale' && !hiddenRefresh.roles.some((r) => r.id === 'whale'))
   const idxAfterBuiltinDel = JSON.parse(fs.readFileSync(path.join(dataDir, 'roles.json'), 'utf8'))
   check(
     '内置形象删除记进 hiddenBuiltins（可手动找回）',
