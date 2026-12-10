@@ -22,7 +22,7 @@ import { shapePlanPayload, turnPlanUsage, extraAmountsOfTurn, quotaBucketForMode
 import { shapeQuotaPayload, windowLabel, fetchGlmPlanQuota, GLM_PLAN_QUOTA_URL, GLM_PLAN_QUOTA_HOSTS } from '../lib/glm-plan-api.mjs'
 import { getPath, TEMPLATES, fetchFromTemplate, pickVendorBalance, listVendorStatus, refreshVendorStatus } from '../lib/vendors.mjs'
 import { isBlockedHost } from '../lib/blocked-host.mjs'
-import { matchTemplateId, buildProviderEntries, invalidateDiscoverCache } from '../lib/discover.mjs'
+import { matchTemplateId, templateIdOfEntry, buildProviderEntries, invalidateDiscoverCache } from '../lib/discover.mjs'
 import { balanceSplit, computeTodayUsage, resolveTodayUsage, pickBalanceInfo, platformUsageUrl } from '../lib/balance.mjs'
 import { mapZcodeTheme, themeOfConfig, resolveZcodeTheme } from '../lib/zcode-theme.mjs'
 import { safeMirrorUrl, isOwnOverlayCommandLine, runtimePaths } from '../lib/overlay.mjs'
@@ -2402,6 +2402,25 @@ function check(name, ok, detail) {
       matchTemplateId(['zhipu-coding']) === 'bigmodel-glm' &&
       matchTemplateId(['cmdgo-bridge']) === null,
     JSON.stringify(matches)
+  )
+  // 身份优先（2026-12-06）：providerId/templateId/providerName 判出的厂商不能被
+  // modelOrder 里的模型名抢走——opencode-go-chat 的模型列表含 deepseek-v4.1-flash，
+  // opencode-go-messages 含 minimax-*，否则 OpenCode Go 模板拿不到自己的 key。
+  const ocId = ['opencode-go-chat', 'opencode-go-chat', 'OpenCode Go (Chat)']
+  const ocModels = ocId.concat(['deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3'])
+  const mmId = ['opencode-go-messages', 'opencode-go-messages', 'OpenCode Go (Anthropic)']
+  const mmModels = mmId.concat(['minimax-m4', 'claude-haiku-5-5', 'qwen3.8-max'])
+  check(
+    '模板匹配：providerId 身份优先于 modelOrder 模型名（OpenCode Go 不被 deepseek/minimax 抢认）',
+    templateIdOfEntry({ identityParts: ocId, matchParts: ocModels }) === 'opencode-go' &&
+      templateIdOfEntry({ identityParts: mmId, matchParts: mmModels }) === 'opencode-go' &&
+      // 强身份判不出时仍回退模型名（UUID providerId 场景）
+      templateIdOfEntry({ identityParts: ['804526c5-uuid'], matchParts: ['deepseek-v4.1-flash'] }) === 'deepseek',
+    JSON.stringify({
+      chat: templateIdOfEntry({ identityParts: ocId, matchParts: ocModels }),
+      messages: templateIdOfEntry({ identityParts: mmId, matchParts: mmModels }),
+      fallback: templateIdOfEntry({ identityParts: ['804526c5-uuid'], matchParts: ['deepseek-v4.1-flash'] }),
+    })
   )
 }
 // 凭据发现的短 TTL 缓存（v1.3.0 复审 N3）：默认路径 5 秒内复用，显式失效后重扫
