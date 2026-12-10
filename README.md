@@ -314,7 +314,7 @@ node lib/cli.mjs json              # 结构化输出
 | `watchdog.json`、`watchdog.log`、`autostart.log`、`overlay-debug.log` | 看门狗状态与日志、会话自启日志、浮层调试日志 |
 | `desktop-runtime/` | Electron 运行时（仅浮层用，可重装） |
 
-市场重装与 `git pull` 都不动这里，配置不丢。
+市场重装与 `git pull` 都不动这里，配置不丢。**但套件管理里的「卸载」会连本目录一起删**（含 `desktop-runtime`，重装后需 `desktop install` 补回）；要保留先 `cp -r` 备份，重装后把 `*.json` 放回。
 
 排障入口：先跑 `node lib/cli.mjs status` 看主口径与服务；反馈问题时菜单 → 「关于 / 自检…」→「全选复制」，把那段脱敏 JSON 一起发出来（不含密钥，路径已脱敏）；服务健康看 `/whale/health`。
 
@@ -334,6 +334,9 @@ node lib/cli.mjs json              # 结构化输出
 | 浮层里点不动 / 数字框打不了字 | 指针先落在角色上；输入控件按上去才接管键盘（旧版浮层可能没有） |
 | 背景图 / 音效改了不生效 | 资产路由 `no-store`，强刷即可；确认替换的是 `assets/` 下的同名文件 |
 | 余额卡说「未找到 DeepSeek API Key」 | 预期：宿主默认没有用户自带凭据，想用就自己配 |
+| `autostart.log` 写 `overlay=skipped:no-runtime` | 运行时被卸载清空了：`desktop install` 重装，并确认 `desktop-runtime/node_modules/electron/dist` 下有 `electron.exe`、`icudtl.dat`、`v8_context_snapshot.bin` 三个文件（缺任一即装了一半） |
+| `overlay-spawn.log` 里 `GPU process exited...code=5` 后 `FATAL: GPU process isn't usable` | 从脚本 / agent 进程树直接 spawn 了 Electron。浮层交给宿主侧拉起（MCP `whale_widget` 的 `overlay_start`），手工跑要 `env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS` |
+| `watchdog.log` 恒 `init: wbUp=false` | 多为假阴性：`tasklist` 在受限环境被拦；或 `cache/<市场>/fox-widget/` 残留旧版本目录、启动项脚本按目录 mtime 选中了它。只留一个版本目录最稳 |
 | Plan 配额没了 | 本分支已砍（唯一数据源是 ZCode 客户端日志） |
 
 </details>
