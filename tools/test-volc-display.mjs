@@ -4,7 +4,8 @@ import vm from 'node:vm'
 import assert from 'node:assert/strict'
 
 const source = fs.readFileSync(new URL('../lib/widget.js', import.meta.url), 'utf8')
-const names = ['volcProviderId', 'resolveDisplaySource', 'volcCard', 'pollVolc', 'cmdgoKey']
+const names = ['volcProviderId', 'resolveDisplaySource', 'volcCard', 'pollVolc', 'cmdgoKey',
+  'quotaBubbleFiveHour', 'quotaBubbleSub', 'volcTurnCostParts', 'opencodeTurnCostParts', 'fmtCountdown']
 const functions = names.map(name => {
   const match = source.match(new RegExp('  function ' + name + '\\([^]*?\\n  }'))
   assert.ok(match, name + ' missing')
@@ -12,8 +13,10 @@ const functions = names.map(name => {
 }).join('\n')
 const requests = []
 let renders = 0
+const now = 1800000000000
 const ctx = vm.createContext({
   displayMode: 'auto', sessionState: null, lastVolcProviderId: '', volcState: null,
+  opencodeState: null, volcSnap: null, opencodeSnap: null, Date: { now: () => now, parse: Date.parse },
   volcPendingKey: '', volcViewKey: '', volcRequestSeq: 0, costBubbleActive: false,
   VOLC_URL: '/whale/volc.json', encodeURIComponent, JSON,
   render() { renders++ }, checkAlerts() {},
@@ -76,3 +79,31 @@ assert.equal(ctx.volcState.volcMode, 'agent')
 assert.equal(ctx.volcState.reason, 'no-data')
 assert.ok(renders > 0)
 console.log('火山显示逻辑：选择、固定模式、失败状态及请求竞态通过')
+
+// 用实际气泡格式函数跑测试：覆盖倒计时、重复采样及换窗口/接入时的差值。
+const resetAt = now + 30 * 60_000
+const codingTurn = { billingSource: 'volc', billingLabel: '火山 Coding Plan', ...coding }
+const volcWindow = (usedPct, reset = resetAt) => ({ name: '5h', label: '5小时', usedPct, resetAt: reset })
+ctx.volcState = { ...coding, ok: true, readAt: 1, windows: [volcWindow(10)] }
+assert.equal(ctx.volcTurnCostParts(codingTurn).sub, '30分后重置')
+ctx.volcState = { ...ctx.volcState, readAt: 2, windows: [volcWindow(12.5)] }
+assert.equal(ctx.volcTurnCostParts(codingTurn).sub, '较上次采样 +2.5% · 30分后重置')
+assert.equal(ctx.volcTurnCostParts(codingTurn).sub, '30分后重置', 'repeated sample has no delta')
+ctx.volcState = { ...ctx.volcState, readAt: 3, windows: [volcWindow(14, resetAt + 60_000)] }
+assert.equal(ctx.volcTurnCostParts(codingTurn).sub, '31分后重置', 'new window has no delta')
+ctx.volcState = { ...agent, ok: true, readAt: 4, windows: [volcWindow(40, resetAt + 60_000)] }
+assert.equal(ctx.volcTurnCostParts(codingTurn), null, 'another provider must not supply the turn bubble')
+const agentTurn = { billingSource: 'volc', billingLabel: '火山 Agent Plan', ...agent }
+assert.equal(ctx.volcTurnCostParts(agentTurn).sub, '31分后重置', 'provider change has no delta')
+ctx.volcState = { ...ctx.volcState, windows: [{ name: 'week', label: '近一周', usedPct: 50 }] }
+assert.equal(ctx.volcTurnCostParts(agentTurn), null, 'weekly quota is not a five-hour window')
+
+const openTurn = { billingSource: 'opencode' }
+const openWindow = percentUsed => ({ label: '5h', percentUsed, resetAt: new Date(resetAt).toISOString() })
+ctx.opencodeState = { ok: true, sampledAt: 1, keySource: 'fixture', windows: [openWindow(21)] }
+assert.equal(ctx.opencodeTurnCostParts(openTurn).sub, '30分后重置')
+ctx.opencodeState = { ...ctx.opencodeState, sampledAt: 2, windows: [openWindow(23)] }
+assert.equal(ctx.opencodeTurnCostParts(openTurn).sub, '较上次采样 +2% · 30分后重置')
+ctx.opencodeState = { ...ctx.opencodeState, sampledAt: 3, keySource: 'other-fixture', windows: [openWindow(27)] }
+assert.equal(ctx.opencodeTurnCostParts(openTurn).sub, '30分后重置', 'credential source change has no delta')
+console.log('订阅气泡：重置倒计时、采样差值、跨窗口与接入切换通过')

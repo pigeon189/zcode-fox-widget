@@ -33,6 +33,7 @@ import { resolveBillingSource, isNightOffpeak } from '../lib/source.mjs'
 import { buildWatchVbs, installWatch, uninstallWatch, watchStatus, loadRuntimeEnv } from '../lib/watch-install.mjs'
 import { waitDockOnline } from '../lib/boot-widget.mjs'
 import { dockQuitForThisBoot } from '../lib/dock-shim.mjs'
+import './test-volc-display.mjs'
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 // 浮层的 desktop/*.cjs 是 CommonJS（Electron 主进程），从 ESM 自检里 require 进来测
