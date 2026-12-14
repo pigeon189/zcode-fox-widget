@@ -194,16 +194,31 @@ function marketplaceReadme() {
 > 若所在环境禁用「新增市场」，可改用分支 ZIP：
 > \`https://github.com/${SOURCE_REPO}/archive/refs/heads/${SOURCE_BRANCH}.zip\`
 
+## 装完自检
+
+重启客户端后按顺序过四条，前三条不过就不用往下看浮层：
+
+\`\`\`bash
+node lib/cli.mjs status                 # ① 服务在跑，版本是本版
+node lib/cli.mjs desktop install        # ② 运行时（重装后必缺，缺了没有浮层）
+curl -s 127.0.0.1:39321/whale/health    # ③ version 必须是本版号
+\`\`\`
+
+④ 在会话里调一次 \`whale_credits\`，能返回今日积分即 MCP 已挂上。MCP 与钩子只在客户端启动时加载，没挂上就重启客户端，别在会话里反复重试。
+
 ## 升级
 
 市场页「刷新」→ 重装 → 重启客户端。数据在插件数据目录，配置、账本、导入的角色都不丢。
 本市场**不启用**挂件内自更新（原地覆盖会和宿主插件管理打架）。
 
+> 「刷新 / 重装」不动数据目录；但**套件管理里的「卸载」会连数据目录一起删**（缩放、主题、角色、账本全没），\`desktop-runtime\` 也一起删。要保留先备份，重装后放回。
+> \`tools/selftest*.mjs\` 会临时起停服务，跑完请复验 \`/whale/health\`。
+
 ## 它会做什么
 
 - 读宿主的用量数据（\`workbuddy.db\` 与会话 transcript）汇总今日积分、本轮消耗、上下文余量
 - \`SessionStart\` 钩子幂等拉起本地挂件服务；\`UserPromptSubmit\` / \`Notification\` 写低频事件
-- 提供 MCP 工具 \`whale_balance\` / \`whale_last_turn\` / \`whale_widget\` / \`whale_config\`
+- 提供 MCP 工具 \`whale_credits\` / \`whale_balance\` / \`whale_last_turn\` / \`whale_widget\` / \`whale_config\`
 - 可选：读 \`DEEPSEEK_API_KEY\` 或插件数据目录 \`config.json\` 里的 key，显示厂商余额（不配也能用）
 - 桌面浮层是一个独立的透明置顶窗口，指针不在角色上时点击穿透
 

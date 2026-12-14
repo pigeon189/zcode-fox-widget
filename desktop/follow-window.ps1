@@ -58,7 +58,7 @@ if ($IntervalMs -lt 16) { $IntervalMs = 16 }
 if ($IntervalMs -gt 2000) { $IntervalMs = 2000 }
 if ($ProcessCacheMs -lt 500) { $ProcessCacheMs = 500 }
 
-$targetProcess = if ($env:WHALE_TARGET_PROCESS) { $env:WHALE_TARGET_PROCESS } else { 'WorkBuddy' }
+$targetProcess = if ($env:WHALE_TARGET_PROCESS) { $env:WHALE_TARGET_PROCESS } else { 'WorkBuddy,WorkBuddy-app' }
 
 $source = @'
 using System;
@@ -288,11 +288,16 @@ public static class WhaleFollow
         HashSet<int> tids = new HashSet<int>();
         try
         {
-            Process[] procs = Process.GetProcessesByName(targetName);
-            foreach (Process p in procs)
+            foreach (string raw in targetName.Split(','))
             {
-                tids.Add(p.Id);
-                p.Dispose();
+                string name = raw.Trim();
+                if (name.Length == 0) continue;
+                Process[] procs = Process.GetProcessesByName(name);
+                foreach (Process p in procs)
+                {
+                    tids.Add(p.Id);
+                    p.Dispose();
+                }
             }
         }
         catch (Exception) { }
