@@ -457,6 +457,59 @@ try {
     assert.deepEqual(control.readRecord(), pending)
   })
 
+  if (process.platform === 'win32') {
+    await test('Windows 原生 CIM：浮层不认领无关进程，旧版与新版看门记录都能恢复', async () => {
+      // Only this test's own idle child stands in for a reused PID. No system
+      // process, real profile, or installed startup entry is touched.
+      const unrelated = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/q', '/k'], {
+        windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+      })
+      const dir = path.dirname(lockFile)
+      const before = new Set(fs.readdirSync(dir))
+      const overlayFile = path.join(dir, 'overlay.json')
+      try {
+        await until(() => unrelated.hasSpawned || unrelated.spawnError)
+        assert.equal(unrelated.spawnError, null)
+        const pid = unrelated.pid
+        assert.ok(helper.isProcessAlive(pid))
+        assert.equal(helper.classifyRecordedPid(pid, process.execPath), 'foreign')
+
+        const { overlayStatus } = await import('../lib/overlay.mjs')
+        fs.writeFileSync(overlayFile, JSON.stringify({ pid, state: 'ready', instanceId: helper.newInstanceId() }))
+        const overlay = await overlayStatus()
+        assert.equal(overlay.running, false)
+        assert.equal(overlay.pending, undefined)
+        assert.equal(overlay.error, undefined)
+
+        fs.writeFileSync(lockFile, JSON.stringify({ pid, at: 12345 }))
+        const legacy = await start({ waitReadyMs: 15000 })
+        assert.equal(legacy.ok, true, JSON.stringify(legacy))
+        assert.notEqual(legacy.pid, pid)
+        assert.equal((await watch.stopWatcher()).ok, true)
+
+        fs.writeFileSync(lockFile, JSON.stringify({
+          ...watch.watcherSource(), pid, state: 'ready', instanceId: helper.newInstanceId(),
+        }))
+        const direct = child([entry, '--daemon'])
+        const current = await ready()
+        assert.equal(current.pid, direct.pid)
+        assert.notEqual(current.pid, pid)
+        assert.equal((await watch.stopWatcher()).ok, true)
+        assert.equal(exited(unrelated), false)
+        assert.equal(helper.isProcessAlive(pid), true)
+      } finally {
+        if (unrelated.pid && !exited(unrelated)) unrelated.kill()
+        await waitExit(unrelated)
+        fs.rmSync(overlayFile, { force: true })
+        for (const file of fs.readdirSync(dir)) {
+          if (file.startsWith('zcode-watch.lock.legacy-') && !before.has(file)) {
+            fs.rmSync(path.join(dir, file))
+          }
+        }
+      }
+    })
+  }
+
   await test('旧版看门命令行核验：只认 node + 本插件 zcode-watch.mjs + --daemon', async () => {
     const node = process.execPath
     assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + entry + '" --daemon'), true)
