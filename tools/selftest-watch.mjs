@@ -522,8 +522,7 @@ try {
 
   await test('旧版看门进程（活）经命令行核验后自动退出并归档迁移', async () => {
     const dir = path.dirname(lockFile)
-    // 本用例会留下归档备份；后面「死 PID 锁」用例按目录里第一个 .bak 取内容，
-    // 不清掉这里新增的文件会让它取错备份（测试间的隐式耦合）。
+    // 测试结束后清理此用例留下的归档。
     const before = new Set(fs.readdirSync(dir))
     try {
       const fakeScript = path.join(scripts, 'legacy-watch.mjs')
@@ -591,24 +590,29 @@ try {
     const dead = child([earlyExitScript])
     assert.equal(await waitExit(dead), 0)
     const text = JSON.stringify({ pid: dead.pid, at: 12345 })
-    const backupCount = () => fs.readdirSync(path.dirname(lockFile)).filter((name) => name.includes('.legacy-')).length
-    const before = backupCount()
+    const dir = path.dirname(lockFile)
+    const backups = () => fs.readdirSync(dir).filter((name) => name.startsWith('zcode-watch.lock.legacy-'))
+    const seen = new Set(backups())
+    const assertNewBackup = () => {
+      const created = backups().filter((name) => !seen.has(name))
+      assert.equal(created.length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, created[0]), 'utf8'), text)
+      seen.add(created[0])
+    }
     fs.writeFileSync(lockFile, text)
     const stopped = await watch.stopWatcher()
     assert.equal(stopped.ok, true)
     assert.equal(stopped.stale, true)
     assert.equal(control.readRecord(), null)
-    assert.equal(backupCount(), before + 1)
-    const backup = fs.readdirSync(path.dirname(lockFile)).find((name) => name.includes('.legacy-'))
-    assert.equal(fs.readFileSync(path.join(path.dirname(lockFile), backup), 'utf8'), text)
+    assertNewBackup()
     fs.writeFileSync(lockFile, text)
     assert.equal((await start()).ok, true)
-    assert.equal(backupCount(), before + 2)
+    assertNewBackup()
     assert.equal((await watch.stopWatcher()).ok, true)
     fs.writeFileSync(lockFile, text)
     const direct = child([entry, '--daemon'])
     assert.equal((await ready()).pid, direct.pid)
-    assert.equal(backupCount(), before + 3)
+    assertNewBackup()
   })
 
   await test('源码指纹包含 boot/overlay/credentials 传递模块和插件版本', async () => {
