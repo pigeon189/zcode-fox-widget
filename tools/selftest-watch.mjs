@@ -429,6 +429,34 @@ try {
     assert.equal(fs.readFileSync(lockFile, 'utf8'), legacy)
   })
 
+  await test('看门进程发现失效 PID 时重启，同名不明和启动保留项维持原保护', async () => {
+    for (const [state, classification] of [['legacy', 'foreign'], ['legacy', 'gone'], ['ready', 'foreign'], ['ready', 'gone']]) {
+      const old = state === 'legacy' ? { pid: process.pid, at: 12345 }
+        : { ...watch.watcherSource(), pid: process.pid, instanceId: helper.newInstanceId(), state }
+      fs.writeFileSync(lockFile, JSON.stringify(old))
+      let inspectedOld = 0
+      const run = await start({ classify: (pid) => {
+        assert.equal(pid, old.pid)
+        inspectedOld++
+        return classification
+      } })
+      assert.ok(inspectedOld > 0)
+      assert.equal(run.ok, true, JSON.stringify(run))
+      assert.notEqual(run.pid, old.pid)
+      assert.equal((await watch.stopWatcher()).ok, true)
+    }
+    const old = { ...watch.watcherSource(), pid: process.pid, instanceId: helper.newInstanceId(), state: 'ready' }
+    control.writeRecord(old)
+    assert.equal((await start({ classify: () => 'unknown' })).reason, 'legacy/manual restart')
+    assert.deepEqual(control.readRecord(), old)
+    assert.equal(watch.staleWatchRecordAfterProbe(old, { ok: false, code: 'CONTROL_TIMEOUT' }, { classify: () => 'foreign' }), false)
+    const pending = { ...old, state: 'starting' }
+    control.writeRecord(pending)
+    const result = await start({ classify: () => { throw new Error('不得检查正在启动的实例') }, waitReadyMs: 80 })
+    assert.equal(result.ok, false)
+    assert.deepEqual(control.readRecord(), pending)
+  })
+
   await test('旧版看门命令行核验：只认 node + 本插件 zcode-watch.mjs + --daemon', async () => {
     const node = process.execPath
     assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + entry + '" --daemon'), true)
