@@ -15,7 +15,7 @@ import vm from 'node:vm'
 import { createRequire } from 'node:module'
 import lifecycleTools from '../lib/instance-lifecycle.cjs'
 
-const { createLifecycle, newInstanceId, enumerateProcesses, isOwnProcessCommandLine, isProcessAlive } = lifecycleTools
+const { createLifecycle, newInstanceId, enumerateProcesses, classifyRecordedPid, isOwnProcessCommandLine, isProcessAlive } = lifecycleTools
 const self = fileURLToPath(import.meta.url)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -83,7 +83,7 @@ if (process.argv[2] === '--fixture') {
     }
     if (child.exitCode === null && child.signalCode === null) throw new Error('Controlled test child did not exit: ' + child.pid)
   }
-  function harness({ mode = 'normal', enumerate, isAlive, spawnOverride, dir = directory() } = {}) {
+  function harness({ mode = 'normal', enumerate, platform, transportStub = false, isAlive, spawnOverride, dir = directory() } = {}) {
     const entryDir = path.join(dir, 'desktop')
     const markerDir = path.join(dir, 'runtime', 'dist')
     const exe = process.platform === 'win32' ? path.join(markerDir, 'electron.exe') : process.platform === 'darwin'
@@ -91,8 +91,11 @@ if (process.argv[2] === '--fixture') {
     const ownCommand = quote(exe) + ' --user-data-dir=' + quote(path.join(dir, 'profile')) + ' ' + quote(entryDir)
     const launched = []
     let spawnCount = 0
+    const lifecycle = createLifecycle({ dataDir: dir, name: 'overlay' })
     const controller = createOverlayController({
-      dataDir: dir, markerDir, entryDir, isAlive,
+      dataDir: dir, markerDir, entryDir, isAlive, platform,
+      lifecycle: transportStub ? { ...lifecycle, withLock: (fn) => fn(),
+        probe: async () => ({ ok: false, code: 'ENOENT', error: 'no owner' }) } : lifecycle,
       installed: () => true, resolveExe: () => exe,
       ensureServer: async () => ({ running: true, port: 39321 }),
       profileDir: () => path.join(dir, 'profile'),
@@ -214,16 +217,63 @@ if (process.argv[2] === '--fixture') {
       assert.equal(isOwnOverlayCommandLine(quote(h.exe) + ' ' + quote(h.entryDir + '-other'), h.markerDir, [h.entryDir]), false)
     })
     await test('PowerShell 枚举异常/非零退出/坏 JSON 不返回成功空', () => {
-      for (const result of [undefined, { status: 1, stdout: '' }, { status: 0, stdout: '{bad' }, { status: 0, stdout: '{}' }, { status: 0, stdout: 'false' }, { status: 0, stdout: '[]', error: new Error('timeout') }, { status: null, stdout: '[]', signal: 'SIGTERM' }]) {
+      for (const result of [undefined, { status: 1, stdout: '' }, { status: 0, stdout: '' }, { status: 0, stdout: '{bad' }, { status: 0, stdout: '{}' }, { status: 0, stdout: 'false' }, { status: 0, stdout: '[]', error: new Error('timeout') }, { status: null, stdout: '[]', signal: 'SIGTERM' }]) {
         assert.equal(enumerateProcesses({ platform: 'win32', spawnSync: () => result }).ok, false)
       }
       assert.equal(enumerateProcesses({ platform: 'win32', spawnSync: () => { throw new Error('denied') } }).ok, false)
       assert.deepEqual(enumerateProcesses({ platform: 'win32', spawnSync: () => ({ status: 0, stdout: '[]' }) }), { ok: true, processes: [] })
       assert.deepEqual(enumerateProcesses({ platform: 'win32', spawnSync: () => ({ status: 0,
         stdout: JSON.stringify([{ ProcessId: 0, CommandLine: null }, { ProcessId: 123, CommandLine: 'C:\\Windows\\example.exe' }]),
-      }) }), { ok: true, processes: [{ pid: 123, commandLine: 'C:\\Windows\\example.exe' }] })
+      }) }), { ok: true, processes: [{ pid: 123, name: '', commandLine: 'C:\\Windows\\example.exe' }] })
       for (const ProcessId of [-1, 1.5, '123']) {
         assert.equal(enumerateProcesses({ platform: 'win32', spawnSync: () => ({ status: 0, stdout: JSON.stringify([{ ProcessId, CommandLine: null }]) }) }).ok, false)
+      }
+    })
+    await test('Windows PID 快照区分异名、缺行和无法判定', () => {
+      const inspect = (rows) => classifyRecordedPid(731, 'C:/Runtime/node.exe', {
+        platform: 'win32', spawnSync: (_exe, args) => {
+          assert.ok(args.at(-1).includes('ProcessId=731'))
+          assert.ok(args.at(-1).includes('ProcessId,Name,CommandLine'))
+          return { status: 0, stdout: rows === null ? '' : JSON.stringify(rows) }
+        },
+      })
+      assert.equal(inspect([{ ProcessId: 731, Name: 'other.exe', CommandLine: null }]), 'foreign')
+      assert.equal(inspect([]), 'gone')
+      assert.equal(inspect([{ ProcessId: 731, Name: 'NODE.EXE', CommandLine: null }]), 'unknown')
+      assert.equal(inspect([{ ProcessId: 731, Name: null, CommandLine: null }]), 'unknown')
+      assert.equal(inspect([{ ProcessId: 731, Name: 1, CommandLine: null }]), 'unknown')
+      assert.equal(inspect(null), 'unknown')
+      if (process.platform === 'win32') {
+        const snapshot = enumerateProcesses({ pids: [process.pid] })
+        assert.equal(snapshot.ok, true, snapshot.error)
+        assert.equal(snapshot.processes.find((row) => row.pid === process.pid)?.name?.toLowerCase(),
+          path.basename(process.execPath).toLowerCase())
+      }
+    })
+    await test('浮层仅在旧 PID 明确失效时重启，身份未知或正在启动则保留', async () => {
+      for (const [state, sample, retry] of [
+        ['legacy', 'foreign', true], ['legacy', 'absent', true],
+        ['ready', 'foreign', true], ['ready', 'absent', true],
+        ['ready', 'unknown', false], ['starting', 'absent', false], ['ready', 'failure', false],
+      ]) {
+        const pid = process.pid
+        const h = harness({
+          platform: 'win32', transportStub: true, isAlive: () => true,
+          enumerate: ({ pids }) => {
+            assert.deepEqual(pids, [pid])
+            if (sample === 'failure') return { ok: false, error: 'denied' }
+            const name = sample === 'foreign' ? 'another-program.exe' : path.basename(h.exe)
+            return { ok: true, processes: sample === 'absent' ? [] : [{ pid, name, commandLine: '' }] }
+          },
+          spawnOverride: () => { throw new Error('reached-spawn') },
+        })
+        const record = state === 'legacy' ? { pid } : { pid, state, instanceId: newInstanceId() }
+        if (state === 'legacy') fs.writeFileSync(path.join(h.dir, 'overlay.json'), JSON.stringify(record))
+        else h.lifecycle.writeRecord(record)
+        const result = await h.start()
+        assert.equal(h.spawnCount(), retry ? 1 : 0, JSON.stringify({ state, sample, result }))
+        if (retry) assert.match(result.error, /reached-spawn/)
+        else assert.deepEqual(h.lifecycle.readRecord(), record)
       }
     })
     await test('POSIX ps 枚举失败与合法空输出分离', () => {

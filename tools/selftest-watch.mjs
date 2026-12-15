@@ -429,6 +429,87 @@ try {
     assert.equal(fs.readFileSync(lockFile, 'utf8'), legacy)
   })
 
+  await test('看门进程发现失效 PID 时重启，同名不明和启动保留项维持原保护', async () => {
+    for (const [state, classification] of [['legacy', 'foreign'], ['legacy', 'gone'], ['ready', 'foreign'], ['ready', 'gone']]) {
+      const old = state === 'legacy' ? { pid: process.pid, at: 12345 }
+        : { ...watch.watcherSource(), pid: process.pid, instanceId: helper.newInstanceId(), state }
+      fs.writeFileSync(lockFile, JSON.stringify(old))
+      let inspectedOld = 0
+      const run = await start({ classify: (pid) => {
+        assert.equal(pid, old.pid)
+        inspectedOld++
+        return classification
+      } })
+      assert.ok(inspectedOld > 0)
+      assert.equal(run.ok, true, JSON.stringify(run))
+      assert.notEqual(run.pid, old.pid)
+      assert.equal((await watch.stopWatcher()).ok, true)
+    }
+    const old = { ...watch.watcherSource(), pid: process.pid, instanceId: helper.newInstanceId(), state: 'ready' }
+    control.writeRecord(old)
+    assert.equal((await start({ classify: () => 'unknown' })).reason, 'legacy/manual restart')
+    assert.deepEqual(control.readRecord(), old)
+    assert.equal(watch.staleWatchRecordAfterProbe(old, { ok: false, code: 'CONTROL_TIMEOUT' }, { classify: () => 'foreign' }), false)
+    const pending = { ...old, state: 'starting' }
+    control.writeRecord(pending)
+    const result = await start({ classify: () => { throw new Error('不得检查正在启动的实例') }, waitReadyMs: 80 })
+    assert.equal(result.ok, false)
+    assert.deepEqual(control.readRecord(), pending)
+  })
+
+  if (process.platform === 'win32') {
+    await test('Windows 原生 CIM：浮层不认领无关进程，旧版与新版看门记录都能恢复', async () => {
+      // Only this test's own idle child stands in for a reused PID. No system
+      // process, real profile, or installed startup entry is touched.
+      const unrelated = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/q', '/k'], {
+        windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+      })
+      const dir = path.dirname(lockFile)
+      const before = new Set(fs.readdirSync(dir))
+      const overlayFile = path.join(dir, 'overlay.json')
+      try {
+        await until(() => unrelated.hasSpawned || unrelated.spawnError)
+        assert.equal(unrelated.spawnError, null)
+        const pid = unrelated.pid
+        assert.ok(helper.isProcessAlive(pid))
+        assert.equal(helper.classifyRecordedPid(pid, process.execPath), 'foreign')
+
+        const { overlayStatus } = await import('../lib/overlay.mjs')
+        fs.writeFileSync(overlayFile, JSON.stringify({ pid, state: 'ready', instanceId: helper.newInstanceId() }))
+        const overlay = await overlayStatus()
+        assert.equal(overlay.running, false)
+        assert.equal(overlay.pending, undefined)
+        assert.equal(overlay.error, undefined)
+
+        fs.writeFileSync(lockFile, JSON.stringify({ pid, at: 12345 }))
+        const legacy = await start({ waitReadyMs: 15000 })
+        assert.equal(legacy.ok, true, JSON.stringify(legacy))
+        assert.notEqual(legacy.pid, pid)
+        assert.equal((await watch.stopWatcher()).ok, true)
+
+        fs.writeFileSync(lockFile, JSON.stringify({
+          ...watch.watcherSource(), pid, state: 'ready', instanceId: helper.newInstanceId(),
+        }))
+        const direct = child([entry, '--daemon'])
+        const current = await ready()
+        assert.equal(current.pid, direct.pid)
+        assert.notEqual(current.pid, pid)
+        assert.equal((await watch.stopWatcher()).ok, true)
+        assert.equal(exited(unrelated), false)
+        assert.equal(helper.isProcessAlive(pid), true)
+      } finally {
+        if (unrelated.pid && !exited(unrelated)) unrelated.kill()
+        await waitExit(unrelated)
+        fs.rmSync(overlayFile, { force: true })
+        for (const file of fs.readdirSync(dir)) {
+          if (file.startsWith('zcode-watch.lock.legacy-') && !before.has(file)) {
+            fs.rmSync(path.join(dir, file))
+          }
+        }
+      }
+    })
+  }
+
   await test('旧版看门命令行核验：只认 node + 本插件 zcode-watch.mjs + --daemon', async () => {
     const node = process.execPath
     assert.equal(watch.looksLikeLegacyWatcher('"' + node + '" "' + entry + '" --daemon'), true)
@@ -441,8 +522,7 @@ try {
 
   await test('旧版看门进程（活）经命令行核验后自动退出并归档迁移', async () => {
     const dir = path.dirname(lockFile)
-    // 本用例会留下归档备份；后面「死 PID 锁」用例按目录里第一个 .bak 取内容，
-    // 不清掉这里新增的文件会让它取错备份（测试间的隐式耦合）。
+    // 测试结束后清理此用例留下的归档。
     const before = new Set(fs.readdirSync(dir))
     try {
       const fakeScript = path.join(scripts, 'legacy-watch.mjs')
@@ -510,24 +590,29 @@ try {
     const dead = child([earlyExitScript])
     assert.equal(await waitExit(dead), 0)
     const text = JSON.stringify({ pid: dead.pid, at: 12345 })
-    const backupCount = () => fs.readdirSync(path.dirname(lockFile)).filter((name) => name.includes('.legacy-')).length
-    const before = backupCount()
+    const dir = path.dirname(lockFile)
+    const backups = () => fs.readdirSync(dir).filter((name) => name.startsWith('zcode-watch.lock.legacy-'))
+    const seen = new Set(backups())
+    const assertNewBackup = () => {
+      const created = backups().filter((name) => !seen.has(name))
+      assert.equal(created.length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, created[0]), 'utf8'), text)
+      seen.add(created[0])
+    }
     fs.writeFileSync(lockFile, text)
     const stopped = await watch.stopWatcher()
     assert.equal(stopped.ok, true)
     assert.equal(stopped.stale, true)
     assert.equal(control.readRecord(), null)
-    assert.equal(backupCount(), before + 1)
-    const backup = fs.readdirSync(path.dirname(lockFile)).find((name) => name.includes('.legacy-'))
-    assert.equal(fs.readFileSync(path.join(path.dirname(lockFile), backup), 'utf8'), text)
+    assertNewBackup()
     fs.writeFileSync(lockFile, text)
     assert.equal((await start()).ok, true)
-    assert.equal(backupCount(), before + 2)
+    assertNewBackup()
     assert.equal((await watch.stopWatcher()).ok, true)
     fs.writeFileSync(lockFile, text)
     const direct = child([entry, '--daemon'])
     assert.equal((await ready()).pid, direct.pid)
-    assert.equal(backupCount(), before + 3)
+    assertNewBackup()
   })
 
   await test('源码指纹包含 boot/overlay/credentials 传递模块和插件版本', async () => {
