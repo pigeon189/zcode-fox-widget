@@ -104,5 +104,13 @@ ZCode 版 DeepSeek 余额小鲸鱼挂件自 v1.1.0 起在本仓库（pigeon189 f
 CHANGELOG.md 与各版本 tag。2026-10-05 起以「ZCode狐娘小挂件（zcode-fox-widget）」
 为名独立发布。
 
+OpenCode Go 本地中转（v1.3.8 新增）
+---------------------------------
+
+- `lib/go-relay.mjs`：思路与协议处理参考 a1271981054/opencode-go-relay
+  （https://github.com/a1271981054/opencode-go-relay），
+  Copyright (c) 2026 opencode-go-relay contributors，MIT License；本仓库为
+  Node.js 重写实现，仅在本机回环地址转发并透传 Authorization，不存储 Key。
+
     Copyright (c) 2026 pigeon189（ZCode狐娘小挂件 / zcode-fox-widget）
     MIT License（见本目录 LICENSE）

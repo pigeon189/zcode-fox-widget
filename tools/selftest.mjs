@@ -7,10 +7,10 @@
 // credit 是否与宿主记的 credit_json 一致。顺带验证 health、主题、钩子、角色、
 // 泡泡等接口。
 //
-// 【弹泡时机】WB 的积分是**逐次模型调用就预先落账**的，所以服务端只在「轮次
-// 推进」时弹**上一轮**（刚开跑的这轮先不弹，否则气泡会在回复刚出首字时就弹、
-// 数字也只是第一笔）。每个被断言的轮次后面都跟一个 credit=0 的触发轮，把它
-// 推成"上一轮"；断言改为认 `turn === 'turn_X'` 而不是具体 seq 值。
+// 【弹泡时机】「一轮跑完」以宿主写出的最终回复行（type=message /
+// role=assistant，每轮至多一条且一定在末行）为准：该行出现即按 offset=0 弹
+// **本轮**整轮积分；只有被中断/无最终回复行的轮，才在下一轮启动时由兜底分支
+// 补报。断言认 `turn === 'turn_X'` 而不是具体 seq 值。
 //
 // 口径红线（承 HANDOFF §7.2.2）：WorkBuddy 的 rawUsage.prompt_tokens **包含**
 // 缓存命中、completion_tokens **包含**思考；自算等价市值必须复用 usageFromRawUsage
@@ -168,7 +168,9 @@ function writeUsage(used, size, atMs) {
 }
 // 一条模型调用（rawUsage 用 WorkBuddy 口径：prompt_tokens 含缓存命中、
 // completion_tokens 含思考）。同一个 conversationRequestId 的多条行归并为「一轮」。
-function appendCall(requestId, modelId, modelName, raw, atMs) {
+// 与宿主一致：工具调用步骤是 type=function_call；一轮**最后一次**调用收尾时
+// 宿主把它写成 type=message / role=assistant（每轮至多一条，且一定是末行）。
+function appendCall(requestId, modelId, modelName, raw, atMs, finalCall) {
   const rawUsage = {
     prompt_tokens: raw.prompt_tokens || 0,
     completion_tokens: raw.completion_tokens || 0,
@@ -184,7 +186,8 @@ function appendCall(requestId, modelId, modelName, raw, atMs) {
   }
   const line = JSON.stringify({
     timestamp: atMs,
-    type: 'function_call',
+    type: finalCall ? 'message' : 'function_call',
+    ...(finalCall ? { role: 'assistant' } : {}),
     providerData: {
       conversationRequestId: requestId,
       model: modelId,
@@ -195,11 +198,12 @@ function appendCall(requestId, modelId, modelName, raw, atMs) {
   })
   fs.appendFileSync(transcriptFile, line + '\n')
 }
-// 一轮 = 一条或多条模型调用。modelRows: [{ model, modelName, usage, credit }]；
-// credit 为该轮的宿主积分合计（写进 credit_json，供 readLatestTurn 取权威值）。
+// 一轮 = 一条或多条模型调用（最后一条即宿主写出的最终回复行）。modelRows:
+// [{ model, modelName, usage, credit }]；credit 为该轮的宿主积分合计（写进
+// credit_json，供 readLatestTurn 取权威值）。
 function insertTurn(requestId, usage, atMs, modelRows, credit) {
   const rows = modelRows || [{ model: MODEL, modelName: 'DeepSeek-V4.1-Flash', usage, credit }]
-  for (const r of rows) {
+  rows.forEach((r, i) => {
     const u = r.usage || usage
     appendCall(
       requestId,
@@ -214,9 +218,10 @@ function insertTurn(requestId, usage, atMs, modelRows, credit) {
         completion_thinking_tokens: u.reasoning_tokens || 0,
         credit: r.credit != null ? r.credit : 0,
       },
-      atMs
+      atMs,
+      i === rows.length - 1
     )
-  }
+  })
   if (credit != null) {
     hostCredits[requestId] = credit
     writeUsage(50_000, 200_000, atMs)
@@ -845,6 +850,188 @@ function check(name, ok, detail) {
     shapes.keys.REF_A === 'k-a' && shapes.keys.REF_B === 'k-b' && shapes.keys.REF_C === 'k-c',
     JSON.stringify(Object.keys(shapes.keys))
   )
+
+  // 火山方舟套餐额度（自上游 main 移植）：V4 签名固定向量 + 双形状塑形 + 错误分类
+  // + 凭据优先级（纯函数，零出网）。签名向量与 dsh-volcark-quota / 官方参考实现对照后锁定。
+  {
+    const { formatXDate, normQuery, volcengineSign, shapeVolcCoding, shapeVolcAfp, volcWindowMeta, classifyVolcError, readVolcCredentials } =
+      await import('../lib/volc-plan.mjs')
+    check(
+      '火山 V4：X-Date 格式与查询串排序',
+      formatXDate(new Date(Date.UTC(2026, 9, 19, 8, 9, 5))) === '20261019T080905Z' &&
+        normQuery({ Version: '2024-01-01', Action: 'GetCodingPlanUsage' }) === 'Action=GetCodingPlanUsage&Version=2024-01-01'
+    )
+    const vNow = Date.UTC(2026, 9, 19, 8, 9, 5)
+    const vQuery = { Action: 'GetCodingPlanUsage', Version: '2024-01-01' }
+    const vSigned = volcengineSign('AKLTdummy', 'SKdummy', 'POST', '/', vQuery, '{}', vNow)
+    check(
+      '火山 V4：固定向量签名（头集 + Authorization 结构 + 签名值锁定）',
+      vSigned['X-Date'] === '20261019T080905Z' &&
+        /^HMAC-SHA256 Credential=AKLTdummy\/20261019\/cn-beijing\/ark\/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=[0-9a-f]{64}$/.test(
+          vSigned.Authorization
+        ) &&
+        vSigned.Authorization.endsWith('Signature=3d02e41badd55e7b3a2102a4c0cd616286bb3ffd3b19003e73d8a400caea0f04'),
+      vSigned.Authorization
+    )
+    check(
+      '火山 V4：body / 时刻 / SK 任一变化签名都变',
+      volcengineSign('AKLTdummy', 'SKdummy', 'POST', '/', vQuery, '{"a":1}', vNow).Authorization !== vSigned.Authorization &&
+        volcengineSign('AKLTdummy', 'SKdummy', 'POST', '/', vQuery, '{}', vNow + 1000).Authorization !== vSigned.Authorization &&
+        volcengineSign('AKLTdummy', 'SKother', 'POST', '/', vQuery, '{}', vNow).Authorization !== vSigned.Authorization
+    )
+    const vShaped = shapeVolcCoding({
+      QuotaUsage: [
+        { Level: 'session', Percent: 42.35, ResetTimestamp: 1768000000 },
+        { Level: 'weekly', Percent: 18, ResetTimestamp: 1768500000 },
+        { Level: 'monthly', Percent: 9.4, ResetTimestamp: 0 },
+      ],
+    })
+    check(
+      '火山塑形：QuotaUsage 三窗口归一（Level→5h/week/month，秒→毫秒）',
+      vShaped &&
+        vShaped.planType === 'coding' &&
+        vShaped.windows.length === 3 &&
+        vShaped.windows[0].name === '5h' &&
+        vShaped.windows[0].label === '5小时' &&
+        Math.abs(vShaped.windows[0].usedPct - 42.35) < 1e-9 &&
+        Math.abs(vShaped.windows[0].remainingPct - 57.65) < 1e-9 &&
+        vShaped.windows[0].resetAt === 1768000000000 &&
+        vShaped.windows[2].name === 'month' &&
+        vShaped.windows[2].resetAt === null,
+      JSON.stringify(vShaped)
+    )
+    check(
+      '火山塑形：QuotaUsage 超 100% 视为已撞墙（exceeded，remaining 不出负数）',
+      (() => {
+        const s = shapeVolcCoding({ QuotaUsage: [{ Level: '5h', Percent: 137, ResetTimestamp: 1 }] })
+        return s.windows[0].usedPct === 100 && s.windows[0].exceeded === true && s.windows[0].remainingPct === 0
+      })()
+    )
+    check('火山塑形：空数据 -> null（不推断订阅状态）', shapeVolcCoding({ QuotaUsage: [] }) === null)
+    const vAfp = shapeVolcAfp({
+      AFPFiveHour: { Quota: 100, Used: 42, ResetTime: 1768000000 },
+      AFPWeekly: { Quota: 100, Used: 5, ResetTime: 0 },
+    })
+    check(
+      '火山塑形：AFP 形状（Quota/Used 折百分比，窗口固定序）',
+      vAfp &&
+        vAfp.planType === 'agent' &&
+        vAfp.windows.length === 2 &&
+        vAfp.windows[0].name === '5h' &&
+        Math.abs(vAfp.windows[0].usedPct - 42) < 1e-9 &&
+        vAfp.windows[0].resetAt === 1768000000000 &&
+        vAfp.windows[1].name === 'week',
+      JSON.stringify(vAfp)
+    )
+    check('火山 Agent 保留近一天窗口', shapeVolcAfp({ AFPDaily: { Quota: '100', Used: '25', ResetTime: 1768000000000 } }).windows[0].name === 'daily')
+    const badNumbers = [undefined, null, '', '  ', false, true, {}, [], 'bad']
+    check(
+      '火山塑形：无效 Used/Percent 不伪造零用量',
+      badNumbers.every(
+        (v) =>
+          shapeVolcAfp({ AFPWeekly: { Quota: 100, Used: v } }) === null &&
+          shapeVolcCoding({ QuotaUsage: [{ Level: 'weekly', Percent: v }] }) === null
+      )
+    )
+    const partialWake = shapeVolcAfp({ AFPFiveHour: { Quota: 100 }, AFPWeekly: { Quota: '100', Used: '0' } })
+    check(
+      '火山塑形：保留真实零值和其它有效窗口（兼容数字字符串）',
+      partialWake.windows.length === 1 && partialWake.windows[0].usedPct === 0 && partialWake.windows[0].remainingPct === 100
+    )
+    const fakeConfig = () => ({ vendorKeys: { 'volc-access-key-id': 'AKLTfake-config', 'volc-access-key-secret': 'fake-config-secret' } })
+    check(
+      '火山凭据：完整环境变量对优先于配置',
+      readVolcCredentials({ VOLC_ACCESS_KEY_ID: 'AKLTfake-env', VOLC_ACCESS_KEY_SECRET: 'fake-env-secret' }, fakeConfig).source === 'env:VOLC_ACCESS_KEY_ID'
+    )
+    check(
+      '火山凭据：半套别名不拼接，回退完整配置对',
+      readVolcCredentials({ VOLC_ACCESS_KEY_ID: 'AKLTfake-env', VOLC_ARK_ACCESS_KEY_SECRET: 'fake-other-secret' }, fakeConfig).ak === 'AKLTfake-config'
+    )
+    check(
+      '火山凭据：半套首选之后仍可选择其它完整环境变量对',
+      readVolcCredentials({ VOLC_ACCESS_KEY_ID: 'AKLTfake-env', ARK_ACCESS_KEY_ID: 'AKLTfake-pair', ARK_ACCESS_KEY_SECRET: 'fake-pair-secret' }, fakeConfig).ak ===
+        'AKLTfake-pair'
+    )
+    check('火山凭据：双键缺一则无凭据', readVolcCredentials({}, () => ({ vendorKeys: { 'volc-access-key-id': 'AKLTfake' } })) === null)
+    check('火山窗口名：未知 Level 原样保留（显示层 label 兜底）', volcWindowMeta('session').name === '5h' && volcWindowMeta('mystery').name === 'mystery')
+    check(
+      '火山错误分类：401/签名类 -> invalid-credentials；InvalidTimestamp -> clock-skew；404 -> not-subscribed',
+      classifyVolcError({ status: 401, code: '', message: 'x' }).reason === 'invalid-credentials' &&
+        classifyVolcError({ status: 400, code: 'SignatureDoesNotMatch', message: 'x' }).reason === 'invalid-credentials' &&
+        classifyVolcError({ status: 400, code: 'InvalidTimestamp', message: 'x' }).reason === 'clock-skew' &&
+        classifyVolcError({ status: 404, code: 'NotFound', message: 'x' }).reason === 'not-subscribed'
+    )
+  }
+
+  // OpenCode Go 额度模块（自上游 main 移植）：三窗口塑形、300s 缓存、采样时间只在
+  // 窗口值变化时推进（stub fetch，零出网）。采样时间用于气泡增量判断，值没变绝不能动。
+  {
+    const origFetch = globalThis.fetch
+    const origKey = process.env.OPENCODE_GO_API_KEY
+    const origNow = Date.now
+    let fetchCount = 0
+    let rollingPct = 42
+    let nowMs = 1_800_000_000_000
+    try {
+      process.env.OPENCODE_GO_API_KEY = 'selftest-ocg-key'
+      globalThis.fetch = async () => {
+        fetchCount++
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              usage: {
+                rolling: { percent: rollingPct, resetsAt: '2026-12-18T06:55:16.000Z' },
+                weekly: { percent: 7, resetsAt: '2026-12-21T00:00:00.000Z' },
+                monthly: { percent: 3, resetsAt: '2027-01-05T00:00:00.000Z' },
+              },
+            }),
+        }
+      }
+      Date.now = () => nowMs
+      const { readOpencodeUsage } = await import('../lib/opencode-usage.mjs')
+      const first = await readOpencodeUsage(true)
+      check(
+        'OCG 额度：三窗口塑形（5h/周/月，带重置时间）并附本地 token 字段',
+        first &&
+          first.ok === true &&
+          Array.isArray(first.windows) &&
+          first.windows.length === 3 &&
+          first.windows[0].label === '5h' &&
+          first.windows[0].percentUsed === 42 &&
+          typeof first.sampledAt === 'number' &&
+          first.tokens &&
+          'lastTurn' in first.tokens &&
+          'today' in first.tokens,
+        JSON.stringify(first && { windows: first.windows, tokens: first.tokens })
+      )
+      const firstSampledAt = first.sampledAt
+      nowMs += 1000
+      rollingPct = 50
+      const cached = await readOpencodeUsage(false)
+      check('OCG 额度：TTL 内不重复打上游（force=false 走缓存）', fetchCount === 1 && cached.windows[0].percentUsed === 42, 'fetchCount=' + fetchCount)
+      nowMs += 300_000
+      const changed = await readOpencodeUsage(false)
+      check(
+        'OCG 额度：TTL 到期重新取数，窗口值变化才推进 sampledAt',
+        fetchCount === 2 && changed.windows[0].percentUsed === 50 && changed.sampledAt > firstSampledAt,
+        JSON.stringify({ fetchCount, sampledAt: changed.sampledAt, firstSampledAt })
+      )
+      nowMs += 300_000
+      const same = await readOpencodeUsage(false)
+      check(
+        'OCG 额度：窗口值没变时 sampledAt 不推进（避免气泡虚报增量）',
+        fetchCount === 3 && same.sampledAt === changed.sampledAt,
+        JSON.stringify({ fetchCount, sampledAt: same.sampledAt, prev: changed.sampledAt })
+      )
+    } finally {
+      globalThis.fetch = origFetch
+      Date.now = origNow
+      if (origKey === undefined) delete process.env.OPENCODE_GO_API_KEY
+      else process.env.OPENCODE_GO_API_KEY = origKey
+    }
+  }
 
   // 池可用判定与展示账号选择（2026-10-04 真机实锤）：网关 limited=true 的账号
   // 即使三个窗口都没满也不算「可用」——月池见底时网关已开始拒绝请求，窗口
@@ -2318,13 +2505,10 @@ try {
   check('启动时对齐历史轮次（seq=0，不弹旧轮次）', first.seq === 0 && first.turn === null, JSON.stringify(first))
 
   // —— B：单模型 DeepSeek 轮次，积分取宿主 credit_json 的权威值 ——
-  // 【弹泡时机】WB 的积分逐次模型调用就落账，服务只在「轮次推进」时弹**上一轮**
-  // （见 server.mjs 的 pollTurnCost：否则气泡会在本轮刚吐首字时就弹，数字也只是
-  // 第一笔）。所以每个被断言的轮次后面紧跟一个 credit=0 的**触发轮**，把它推成
-  // "上一轮"。触发轮 credit=0，不影响"今日积分 = 各轮之和"的总量断言。
+  // 【弹泡时机】本轮写入最终回复行（type=message / role=assistant）即视为跑完，
+  // 服务立刻按 offset=0 弹**本轮**积分（不再是「下一轮启动时弹上一轮」）。
   const atB = Date.now()
   insertTurn('turn_B', USAGE_B, atB, null, 12)
-  insertTurn('turn_B_adv', USAGE_B, atB + 1500, null, 0)
   let second = null
   const deadline = Date.now() + 8000
   while (Date.now() < deadline) {
@@ -2332,7 +2516,7 @@ try {
     second = await getJson(port, '/whale/last-turn.json')
     if (second && second.turn === 'turn_B') break
   }
-  check('新轮次被识别（推进到触发轮时弹出 turn_B，seq 递增）', second && second.turn === 'turn_B' && second.seq > 0, JSON.stringify(second))
+  check('本轮收尾即弹出（最终回复行写入后报 turn_B，seq 递增）', second && second.turn === 'turn_B' && second.seq > 0, JSON.stringify(second))
   check(
     '本轮 credit 取宿主 credit_json 的权威值（currency=CREDIT，partial=false）',
     second && second.credit === 12 && second.amount === 12 && second.currency === 'CREDIT' && second.partial === false,
@@ -2368,7 +2552,6 @@ try {
     ],
     10
   )
-  insertTurn('turn_C_adv', USAGE_B, atC + 1500, null, 0)
   let third = null
   const deadlineC = Date.now() + 8000
   while (Date.now() < deadlineC) {
@@ -2400,7 +2583,6 @@ try {
   insertTurn('turn_G', { input_tokens: 200_000, output_tokens: 20_000 }, atG, [
     { model: 'GLM-5.3-Flash', modelName: 'GLM-5.3-Flash', usage: { input_tokens: 200_000, output_tokens: 20_000 }, credit: 8 },
   ], 8)
-  insertTurn('turn_G_adv', { input_tokens: 50_000, output_tokens: 5_000 }, atG + 1500, null, 0)
   let thirdG = null
   const deadlineG = Date.now() + 8000
   while (Date.now() < deadlineG) {
@@ -2409,10 +2591,63 @@ try {
     if (thirdG && thirdG.turn === 'turn_G') break
   }
   check(
-    'GLM 单模型轮次被识别（推进后弹出 turn_G，vendor=glm）',
+    'GLM 单模型轮次被识别（收尾即弹出 turn_G，vendor=glm）',
     thirdG && thirdG.turn === 'turn_G' && thirdG.seq > 2 && thirdG.vendor === 'glm',
     JSON.stringify({ seq: thirdG && thirdG.seq, vendor: thirdG && thirdG.vendor })
   )
+
+  // —— 回归（2026-12-18 用户实测）：气泡必须报**本轮**，且在本轮结束时弹 ——
+  // 旧逻辑在下一轮启动时弹上一轮（每轮气泡都滞后一轮，报的是旧轮积分）。这里钉住：
+  //   1) 一轮只有工具调用步骤（function_call）时属于进行中：不弹、载荷不变；
+  //   2) 本轮最终回复行（message/assistant）落盘后：立刻按 offset=0 报本轮整轮积分。
+  {
+    const atIn = Date.now()
+    appendCall(
+      'turn_inprog',
+      'deepseek-flash',
+      'DeepSeek-V4.1-Flash',
+      { prompt_tokens: 80_000, completion_tokens: 2_000, credit: 1.5 },
+      atIn,
+      false
+    )
+    hostCredits['turn_inprog'] = 1.5
+    writeUsage(50_000, 200_000, atIn)
+    await new Promise((r) => setTimeout(r, 3200))
+    const mid = await getJson(port, '/whale/last-turn.json')
+    check(
+      '进行中的轮不弹气泡（无最终回复行，载荷仍是上一完成轮 turn_G）',
+      mid && mid.turn === 'turn_G',
+      JSON.stringify({ turn: mid && mid.turn, seq: mid && mid.seq })
+    )
+    // 本轮最后一次模型调用（多调用合计 1.5 + 3 = 4.5），宿主落账整轮 4.5，并写出最终回复行
+    appendCall(
+      'turn_inprog',
+      'deepseek-flash',
+      'DeepSeek-V4.1-Flash',
+      { prompt_tokens: 80_000, completion_tokens: 8_000, credit: 3 },
+      atIn + 1500,
+      true
+    )
+    hostCredits['turn_inprog'] = 4.5
+    writeUsage(50_000, 200_000, Date.now())
+    let curTurn = null
+    const deadlineCur = Date.now() + 8000
+    while (Date.now() < deadlineCur) {
+      await new Promise((r) => setTimeout(r, 400))
+      curTurn = await getJson(port, '/whale/last-turn.json')
+      if (curTurn && curTurn.turn === 'turn_inprog') break
+    }
+    check(
+      '本轮最终回复行落盘即弹本轮整轮积分（offset=0，credit=4.5 取宿主 credit_json）',
+      curTurn &&
+        curTurn.turn === 'turn_inprog' &&
+        curTurn.credit === 4.5 &&
+        curTurn.amount === 4.5 &&
+        curTurn.currency === 'CREDIT' &&
+        curTurn.partial === false,
+      JSON.stringify({ turn: curTurn && curTurn.turn, credit: curTurn && curTurn.credit, partial: curTurn && curTurn.partial })
+    )
+  }
 
   // Plan 配额端到端：WorkBuddy 无此能力，接口如实返回 ok:false（不冒充套餐口径）
   const plan = await getJson(port, '/whale/plan.json')
@@ -2421,6 +2656,46 @@ try {
     plan && plan.ok === false && plan.reason === 'not-supported-on-workbuddy',
     JSON.stringify(plan).slice(0, 160)
   )
+
+  // 第三方额度（自上游 main 移植）：火山方舟按套餐分别查询 —— 无 IAM 凭据时快速
+  // 返回 no-credentials（不出网），且请求的 mode 原样反映在 planType 上
+  const volcCoding = await getJson(port, '/whale/volc.json?mode=coding')
+  const volcAgent = await getJson(port, '/whale/volc.json?mode=agent')
+  check(
+    '火山额度接口：无 IAM 凭据时如实返回 no-credentials（按请求套餐）',
+    volcCoding &&
+      volcCoding.ok === false &&
+      volcCoding.reason === 'no-credentials' &&
+      volcCoding.planType === 'coding' &&
+      volcAgent &&
+      volcAgent.ok === false &&
+      volcAgent.reason === 'no-credentials' &&
+      volcAgent.planType === 'agent',
+    JSON.stringify({ coding: volcCoding, agent: volcAgent }).slice(0, 240)
+  )
+  {
+    const wsrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'widget.js'), 'utf8')
+    const ssrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'server.mjs'), 'utf8')
+    check(
+      '前端含第三方额度档：火山方舟 / OpenCode Go 选项、额度卡、轮询与接口',
+      /soundOpt\('volc', '火山方舟'\)/.test(wsrc) &&
+        /soundOpt\('opencode', 'OpenCode Go'\)/.test(wsrc) &&
+        /function volcCard\(\)/.test(wsrc) &&
+        /function opencodeCard\(\)/.test(wsrc) &&
+        /function pollVolc\(force\)/.test(wsrc) &&
+        /function pollOpencode\(force\)/.test(wsrc) &&
+        /VOLC_URL = '\/whale\/volc\.json'/.test(wsrc) &&
+        /OPENCODE_URL = '\/whale\/opencode\.json'/.test(wsrc) &&
+        /src === 'volc' \? volcCard\(\) : src === 'opencode' \? opencodeCard\(\) : cmdgoCard\(\)/.test(wsrc)
+    )
+    check(
+      '服务端含火山与 OpenCode Go 额度路由及模块导入',
+      ssrc.includes("pathname === '/whale/volc.json'") &&
+        ssrc.includes("pathname === '/whale/opencode.json'") &&
+        ssrc.includes("from './volc-plan.mjs'") &&
+        ssrc.includes("from './opencode-usage.mjs'")
+    )
+  }
   check(
     '每轮消耗不带套餐口径（planTurn=false / quotaPct/planPct/extraAmounts 均为 null）',
     third && third.planTurn === false && third.quotaPct === null && third.planPct === null && third.extraAmounts === null,
@@ -2909,8 +3184,8 @@ try {
   )
   check('用量记录：口径声明为积分（unit=credit）', usage && usage.ok && usage.unit === 'credit', 'unit=' + (usage && usage.unit))
   if (usage && usage.ok) {
-    // 今日积分 = turn_A + B + C + G 的宿主 credit 之和（积分是唯一主口径）
-    const expectedTodayCredit = 0.5 + 12 + 10 + 8
+    // 今日积分 = turn_A + B + C + G + turn_inprog 的宿主 credit 之和（积分是唯一主口径）
+    const expectedTodayCredit = 0.5 + 12 + 10 + 8 + 4.5
     check(
       '用量记录：今日积分 = 各轮宿主 credit 之和',
       Math.abs(usage.today.credit - expectedTodayCredit) < 1e-9 && Math.abs(usage.today.total - expectedTodayCredit) < 1e-9,
@@ -3004,9 +3279,8 @@ try {
   const atH = Date.now()
   const H_USAGE = { input_tokens: 120_000, cache_read_input_tokens: 20_000, output_tokens: 8_000 }
   insertTurn('turn_H', H_USAGE, atH, [{ model: 'gpt-5.6-terra', modelName: 'GPT-5.6', usage: H_USAGE, credit: 5 }], 5)
-  // 触发轮也用 OpenAI 模型（credit=0）：后面 CLI / MCP 的断言走 readLatestTurn()
+  // 最新一轮即为刚收尾的 OpenAI 模型轮：后面 CLI / MCP 的断言走 readLatestTurn()
   // 读**最新**一轮，得让最新轮仍然是 $ 计价的模型
-  insertTurn('turn_H_adv', H_USAGE, atH + 1500, [{ model: 'gpt-5.6-terra', modelName: 'GPT-5.6', usage: H_USAGE, credit: 0 }], 0)
   let lastTurn = null
   const deadlineH = Date.now() + 8000
   while (Date.now() < deadlineH) {
@@ -3056,11 +3330,10 @@ try {
   // —— F：免费模型轮（宿主促销 x0.00 + 独家限免）——
   // 端到端断言（2026-10-14 审查 P1-1：此前气泡链路零覆盖，且字段在服务端被丢、
   // 分支被 billable===false 遮蔽，功能实际不生效）。夹具见 spawnServer 之前。
-  // 触发轮同模型 credit=0：把 turn_F 推成"上一轮"弹出。
+  // 本轮的最终回复行写出后即在本轮结束点弹出（不再需要额外的触发轮）。
   const atF = Date.now()
   const F_USAGE = { input_tokens: 60_000, cache_read_input_tokens: 50_000, output_tokens: 6_000 }
   insertTurn('turn_F', F_USAGE, atF, [{ model: 'step-5-preview', modelName: 'Step-5', usage: F_USAGE, credit: 0 }], 0)
-  insertTurn('turn_F_adv', F_USAGE, atF + 1500, [{ model: 'step-5-preview', modelName: 'Step-5', usage: F_USAGE, credit: 0 }], 0)
   let freeTurn = null
   const deadlineF = Date.now() + 8000
   while (Date.now() < deadlineF) {
@@ -4928,6 +5201,35 @@ try {
   })
   const dmBad = await getJson(port, '/whale/size.json')
   check('displayMode 非法值被丢弃（保留原值）', dmBad.displayMode === 'plan', 'displayMode=' + dmBad.displayMode)
+  // 第三方额度档：volc / opencode 可持久化，火山套餐（volcMode）同样往返
+  await fetch('http://127.0.0.1:' + port + '/whale/size.json', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scale: 1.5, displayMode: 'volc', volcMode: 'agent' }),
+  })
+  const dmVolc = await getJson(port, '/whale/size.json')
+  check(
+    'displayMode 支持第三方额度档（volc）且 volcMode 持久化',
+    dmVolc.displayMode === 'volc' && dmVolc.volcMode === 'agent',
+    JSON.stringify({ displayMode: dmVolc.displayMode, volcMode: dmVolc.volcMode })
+  )
+  await fetch('http://127.0.0.1:' + port + '/whale/size.json', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scale: 1.5, displayMode: 'opencode', volcMode: 'hacker' }),
+  })
+  const dmOc = await getJson(port, '/whale/size.json')
+  check(
+    'displayMode 支持 OpenCode Go 档；非法 volcMode 被丢弃（保留原值）',
+    dmOc.displayMode === 'opencode' && dmOc.volcMode === 'agent',
+    JSON.stringify({ displayMode: dmOc.displayMode, volcMode: dmOc.volcMode })
+  )
+  // 还原，避免影响后续按旧配置断言的用例
+  await fetch('http://127.0.0.1:' + port + '/whale/size.json', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scale: 1.5, displayMode: 'plan', volcMode: 'coding' }),
+  })
 
   // 默认位置（issue #11）：四个角写入 / 回读，非法值丢弃；默认仍是右下
   const cornerInitial = await getJson(port, '/whale/size.json')
@@ -5020,7 +5322,6 @@ try {
     '重启前 seq=' + seqBeforeRestart + '，重启后 ' + JSON.stringify(afterRestart)
   )
   insertTurn('turn_D', USAGE_B, Date.now(), null, 6)
-  insertTurn('turn_D_adv', USAGE_B, Date.now(), null, 0)
   let fourth = null
   const deadlineD = Date.now() + 8000
   while (Date.now() < deadlineD) {
@@ -5043,7 +5344,6 @@ try {
     { model: 'GLM-5.3-Flash', modelName: 'GLM-5.3-Flash', usage: { input_tokens: 250_000, cache_read_input_tokens: 200_000, output_tokens: 50_000 }, credit: 3 },
   ]
   insertTurn('turn_E', USAGE_B, atE, multiRows, 9)
-  insertTurn('turn_E_adv', USAGE_B, atE + 1500, null, 0)
   let fifth = null
   const deadlineE = Date.now() + 8000
   while (Date.now() < deadlineE) {
