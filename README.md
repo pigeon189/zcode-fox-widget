@@ -162,6 +162,8 @@ echo 'sk-xxxxxxxx' | node lib/cli.mjs key   # 走 stdin，不留命令行痕迹
 
 一轮对话结束后，宿主把这一轮的 credit 与上下文用量写进 `session_usage` 与会话 transcript；挂件按 `conversationRequestId` 取出本轮，优先用宿主结算后的 `credit_json`，宿主还没结算时按 `rawUsage.credit` 兜底并标「结算中」。结果分成两路：气泡报本轮 credit（以及模型调用次数），账本按今日 / 近 7 天 / 逐轮聚合、可搜索；`≈` 金额是参考值，由公开价目折出来，积分主数字不受价目影响。逐档核对用 `node lib/cli.mjs turn`，口径细节见 [数据与计价口径](#数据与计价口径)。
 
+**气泡时机**：本轮最终回复行（`message` / `assistant`）落盘后，服务端下一拍（轮询 2.5 秒）+ 前端 1 秒内弹出；宿主托管模型若 `credit_json` 尚未追上最多再等 4 秒（超时按 `rawUsage` 兜底发布）。自定义模型（`custom-local:*`）宿主不记积分，不等这 4 秒窗口。被中断 / 没有最终回复行的轮次，在下一轮启动时由兜底分支补报。
+
 ### 显示与自动跟随
 
 菜单「显示」只切换气泡 / 额度卡显示什么，不改变记账与用量记录口径；凭据配置见 [显示源与凭据](#显示源与凭据)。
@@ -400,6 +402,7 @@ node lib/cli.mjs json              # 结构化输出
 | 积分 / 上下文一直读不到 | 看 `/whale/hook.json` 有没有 `sessionId`；再看 `/whale/context.json` 的 `reason`（`db-unavailable` = 库读不到或 Node < 22.5） |
 | 今日积分比客户端小 | 只扫最近 60 个会话、每个只读尾部窗口的性能取舍；看 `scannedTranscripts` / `truncatedTranscripts` 判断扫描范围 |
 | 每轮消耗不弹 | 需要宿主完成过一轮对话（transcript 有 `rawUsage`），且菜单开关是开的 |
+| 气泡有时任务结束就弹、有时下一轮启动才弹 | 被中断 / 无最终回复行（末行不是 `message` + `assistant`）的轮次由兜底分支在下一轮启动时补报；正常收尾的轮次在回复行落盘后 1–3.5 秒内弹出（宿主托管模型未结算时最多再等 4 秒；自定义模型不等） |
 | 等价金额虚高十几倍 | 折价踩了「input 含缓存」的坑；积分主数字不受影响，`cli.mjs turn` 看逐档 |
 | 角色不跟着 WorkBuddy 走 | `window stop` → `window start` 重建；`WHALE_DEBUG_PORT` 启动可看 `overlay-debug.log` |
 | 浮层里点不动 / 数字框打不了字 | 指针先落在角色上；输入控件按上去才接管键盘（旧版浮层可能没有） |

@@ -2694,6 +2694,51 @@ try {
     )
   }
 
+  // —— H：自定义模型（custom-local:*）轮次：宿主不记积分（credit_json 无该键）——
+  // 回归（2026-12-18 用户实测）：此前 settled 恒 false，每轮都要等满服务端 4s 结算窗，
+  // 用户稍快追问就落到「下一轮启动时补报」。自定义模型没有宿主账可等，应在收尾后
+  // 首个轮询即发布（不等 4s），且不标 partial。
+  {
+    // 时间戳放到 30 天前：本轮只考「气泡发布时机」，不进入今日 / 7 天用量记录榜的
+    // 断言样本（usage-record 按 ts 过滤窗口，仍会被 readLatestTurn 当最新一轮读取）
+    const atCustom = Date.now() - 30 * 86400_000
+    const customStart = Date.now()
+    insertTurn(
+      'turn_custom',
+      { input_tokens: 120_000, output_tokens: 3_000 },
+      atCustom,
+      [
+        {
+          model: 'custom-local:deepseek-v4.1-flash',
+          modelName: 'deepseek-v4.1-flash',
+          usage: { input_tokens: 120_000, output_tokens: 3_000 },
+          credit: 0,
+        },
+      ],
+      null // 不写 hostCredits：模拟宿主对 custom-local 不记积分
+    )
+    let customTurn = null
+    const deadlineCustom = Date.now() + 3900
+    while (Date.now() < deadlineCustom) {
+      await new Promise((r) => setTimeout(r, 300))
+      customTurn = await getJson(port, '/whale/last-turn.json')
+      if (customTurn && customTurn.turn === 'turn_custom') break
+    }
+    check(
+      '自定义模型轮次收尾即报（不等宿主 4s 结算窗），partial=false',
+      customTurn &&
+        customTurn.turn === 'turn_custom' &&
+        customTurn.credit === 0 &&
+        customTurn.billable === false &&
+        customTurn.partial === false,
+      JSON.stringify({
+        turn: customTurn && customTurn.turn,
+        partial: customTurn && customTurn.partial,
+        elapsedMs: Date.now() - customStart,
+      })
+    )
+  }
+
   // Plan 配额端到端：WorkBuddy 无此能力，接口如实返回 ok:false（不冒充套餐口径）
   const plan = await getJson(port, '/whale/plan.json')
   check(
