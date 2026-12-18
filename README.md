@@ -36,8 +36,8 @@
 </tr>
 <tr>
 <td width="33%" valign="top">
-  <b>🎭 六套角色与音效</b><br/>
-  <sub>嘎啦嘛 / 大肥鱼 / GPT娘 / kimi娘 / 小克 / 哈基米；按模型自动换角色、气泡配色自定义，三套内置音效可导入。</sub>
+  <b>🎭 七套角色与音效</b><br/>
+  <sub>嘎啦嘛 / 大肥鱼 / GPT娘 / kimi娘 / 小克 / 哈基米 / WorkBuddy娘；按模型自动换角色、气泡配色自定义，三套内置音效可导入。</sub>
 </td>
 <td width="33%" valign="top">
   <b>🐾 浮层与桌宠</b><br/>
@@ -169,9 +169,14 @@ echo 'sk-xxxxxxxx' | node lib/cli.mjs key   # 走 stdin，不留命令行痕迹
 <td align="center"><img src="assets/xiaoke.png" width="96" alt="小克"><br/><sub><b>小克</b><br/>claude / anthropic</sub></td>
 <td align="center"><img src="assets/gemini.png" width="96" alt="哈基米"><br/><sub><b>哈基米</b><br/>gemini</sub></td>
 </tr>
+<tr>
+<td align="center"><img src="assets/workbuddy.png" width="96" alt="WorkBuddy娘"><br/><sub><b>WorkBuddy娘</b><br/>hunyuan / hy3 / hy4（basename 以 hy+数字 开头）</sub></td>
+<td></td>
+<td></td>
+</tr>
 </table>
 
-「按模型换角色」按模型标识的**小写子串**匹配上表关键词（宿主给的标识形如 `<provider>/<model>`，只有子串匹配能罩住各家写法）；认不出的模型不动当前角色，手选形象后自动关闭换角。每套角色有专属台词池；角色可导入、改名、删除，内置形象也能隐藏；每个角色还能单独改浅色 / 深色两档气泡配色（内嵌调色板 + HEX/RGB 输入）。
+「按模型换角色」按模型标识的**小写子串**匹配上表关键词（宿主给的标识形如 `<provider>/<model>`，WorkBuddy 自定义模型带 `custom-local:` 前缀，判定前统一剥掉）；腾讯混元（`hy`+数字开头或含 `hunyuan`）归 WorkBuddy 娘，`fast-model` 等宿主路由别名与暂无立绘的族不动当前角色。认不出的模型不动当前角色，手选形象后自动关闭换角。每套角色有专属台词池；角色可导入、改名、删除，内置形象也能隐藏；每个角色还能单独改浅色 / 深色两档气泡配色（内嵌调色板 + HEX/RGB 输入）。
 
 **音效**：内置三套——小黄鸭（`duck`）、嘀嘟（`fx1`）、猫娘（`nya`，按压喵声、松手静音；素材 CC0，出处见 [`NOTICE`](./NOTICE) 与 [`docs/CATGIRL-SOUND-NOTES.md`](./docs/CATGIRL-SOUND-NOTES.md)）；支持导入自定义音效集，音量可调、0 即静音。
 

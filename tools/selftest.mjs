@@ -57,7 +57,7 @@ const { mapHostTheme, themeOfPreferences, resolveHostTheme } = await import('../
 const { safeMirrorUrl, overlaySpawnEnv, overlayStopOutcome, stopOverlay } = await import('../lib/overlay.mjs')
 const { MODEL_ROLE_RULES, roleIdForModel, BUILTIN_ROLES } = await import('../lib/paths.mjs')
 const { findApiKey, readPluginConfig } = await import('../lib/credentials.mjs')
-const { resolveBillingSource, isNightOffpeak, resolveHostBillingSource } = await import('../lib/source.mjs')
+const { resolveBillingSource, isNightOffpeak, resolveHostBillingSource, resolveCustomModelSource, volcModeByUrl } = await import('../lib/source.mjs')
 const { readLatestTurn, resolveSession, readContextUsage, usageFromRawUsage, CREDIT_CURRENCY } = await import('../lib/turn-cost.mjs')
 const { nodeBin } = await import('../lib/service.mjs')
 
@@ -1649,6 +1649,51 @@ function check(name, ok, detail) {
       resolveBillingSource('xiaomi-mimo', 'mimo-v2.6-pro', 'https://token-plan-cn.xiaomimimo.com').timeMode === 'offpeak-x0.8' &&
       resolveBillingSource('bigmodel-standard-api', 'GLM-5.3').timeMode === 'none'
   )
+  // ---------- WorkBuddy 自动跟随：WB积分 + 自定义模型（custom-local:*）按 baseURL 判源 ----------
+  {
+    const cm = (entry, model) => resolveCustomModelSource(model || 'custom-local:x', entry)
+    check(
+      'WB积分：内置模型恒为 credits（展示名 WB积分）',
+      resolveHostBillingSource('deepseek-v4.1-flash').source === 'credits' &&
+        resolveHostBillingSource('deepseek-v4.1-flash').label === 'WB积分' &&
+        resolveHostBillingSource('hy4flash').source === 'credits' &&
+        resolveHostBillingSource('hy4flash').label === 'WB积分'
+    )
+    check(
+      '自定义模型判源：本地 Go 中转（127.0.0.1/relay）→ OpenCode Go，而不是按模型名算成 DeepSeek 余额',
+      cm({ url: 'http://127.0.0.1:39321/relay/v1/chat/completions' }, 'custom-local:deepseek-v4.1-flash').source === 'opencode' &&
+        cm({ url: 'http://localhost:39321/relay/v1/chat/completions' }).source === 'opencode' &&
+        cm({ url: 'http://127.0.0.1:39321/relay/v1/chat/completions' }, 'custom-local:deepseek-v4.1-flash').customLocal === true
+    )
+    check(
+      '自定义模型判源：GLM（bigmodel）/ DeepSeek（api.deepseek.com）按 baseURL 绑定各家',
+      cm({ url: 'https://open.bigmodel.cn/api/paas/v4' }, 'custom-local:glm-5.3').source === 'glm' &&
+        cm({ url: 'https://api.deepseek.com/v1' }, 'custom-local:deepseek-v4.1-flash').source === 'ds' &&
+        cm({ url: 'https://opencode.ai/zen/go/v1/chat/completions' }).source === 'opencode'
+    )
+    check(
+      '自定义模型判源：火山官方 URL 路径区分套餐与按量（/api/coding → coding、/api/plan → agent、/api/v3 → 按量）',
+      volcModeByUrl('https://ark.cn-beijing.volces.com/api/coding') === 'coding' &&
+        volcModeByUrl('https://ark.cn-beijing.volces.com/api/coding/v3') === 'coding' &&
+        volcModeByUrl('https://ark.cn-beijing.volces.com/api/plan') === 'agent' &&
+        volcModeByUrl('https://ark.cn-beijing.volces.com/api/v3') === 'api' &&
+        volcModeByUrl('https://ark.cn-beijing.volces.com/api/v3?x=1') === 'unknown' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/coding' }).source === 'volc' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/coding' }).volcMode === 'coding' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/plan' }).volcMode === 'agent' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/plan' }).label === '火山 Agent Plan' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/v3' }).source === 'volc-api' &&
+        cm({ url: 'https://ark.cn-beijing.volces.com/api/v3' }).volcMode === 'api'
+    )
+    check(
+      '自定义模型判源：认不出的 URL → tokens（不冒充厂商）；无 url/坏 URL → null（回落 WB积分）',
+      cm({ url: 'https://my-gateway.example.com/v1' }).source === 'tokens' &&
+        cm({ url: 'https://opencode.ai/inference/openai/v1/chat/completions' }).source === 'tokens' &&
+        cm({ url: '' }) === null &&
+        cm({}) === null &&
+        cm({ url: 'not-a-url' }) === null
+    )
+  }
   // isNightOffpeak：北京时间 0–8 点（构造两个确定时刻验证）
   const atNight = Date.UTC(2026, 8, 29, 20, 0, 0) // 北京 09-30 04:00
   const atDay = Date.UTC(2026, 8, 29, 6, 0, 0) // 北京 09-29 14:00
@@ -3800,8 +3845,23 @@ try {
       roleIdForModel('qwen3.8-max') === null &&
         roleIdForModel('MiniMax-M3') === null &&
         roleIdForModel('mimo-v2.6-pro') === null &&
+        roleIdForModel('fast-model') === null &&
+        roleIdForModel('step-5-preview') === null &&
         roleIdForModel('') === null &&
         roleIdForModel(null) === null
+    )
+    check(
+      'roleIdForModel：腾讯混元 HY 族 → workbuddy（WorkBuddy 娘），并剥掉 custom-local 前缀',
+      roleIdForModel('hy4flash') === 'workbuddy' &&
+        roleIdForModel('hy4flash-free') === 'workbuddy' &&
+        roleIdForModel('hy4flashdev-exp1') === 'workbuddy' &&
+        roleIdForModel('hy3') === 'workbuddy' &&
+        roleIdForModel('hy4-preview') === 'workbuddy' &&
+        roleIdForModel('hunyuan-turbo') === 'workbuddy' &&
+        roleIdForModel('custom-local:hy4flash') === 'workbuddy' &&
+        roleIdForModel('custom-local:glm-5.3') === 'fox' &&
+        roleIdForModel('custom-local:deepseek-v4.1-flash') === 'whale',
+      [roleIdForModel('hy4flash'), roleIdForModel('custom-local:hy4flash'), roleIdForModel('custom-local:glm-5.3')].join(',')
     )
     // 前端不引 ESM，映射表在 widget.js 里各存一份——两边关键词必须一致（防漂移）
     const widgetSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'widget.js'), 'utf8')
@@ -3844,6 +3904,13 @@ try {
       'google/gemini-4-argon',
       'qwen3.8-max',
       'MiniMax-M3',
+      'hy4flash',
+      'hy3',
+      'hunyuan-turbo',
+      'custom-local:hy4flash',
+      'custom-local:glm-5.3',
+      'fast-model',
+      'step-5-preview',
       '',
     ]
     check(
@@ -3851,10 +3918,11 @@ try {
       !!frontendRole && samples.every((m) => frontendRole(m) === roleIdForModel(m)),
       !!frontendRole ? samples.map((m) => m + '→' + String(frontendRole(m))).join(', ') : '未从 widget.js 解析到 roleForModel'
     )
-    // 哈基米（gemini 族）的注册完整性：内置清单有它、立绘文件真实存在
+    // 内置角色的注册完整性：内置清单有它、立绘文件真实存在
     check(
-      '内置角色：gemini（哈基米）在 BUILTIN_ROLES 里且立绘文件存在',
+      '内置角色：gemini（哈基米）与 workbuddy（WorkBuddy娘）在 BUILTIN_ROLES 里且立绘文件存在',
       BUILTIN_ROLES.some((r) => r.id === 'gemini' && r.name === '哈基米') &&
+        BUILTIN_ROLES.some((r) => r.id === 'workbuddy' && r.name === 'WorkBuddy娘') &&
         BUILTIN_ROLES.every((r) => fs.existsSync(r.image)),
       JSON.stringify(BUILTIN_ROLES.map((r) => r.id + ':' + (fs.existsSync(r.image) ? 'ok' : 'missing')))
     )
@@ -4609,13 +4677,13 @@ try {
     imgDef.equals(glmPng) && imgDef.readUInt32BE(16) === 610 && imgDef.readUInt32BE(20) === 610,
     'len=' + imgDef.length
   )
-  // 六张内置立绘的统一几何：画布 610×610、内容高 587、内容右边与底边都贴到画布边。
+  // 全部内置立绘的统一几何：画布 610×610、内容高 587、内容右边与底边都贴到画布边。
   // 这条是最容易在换立绘时漏掉的（漏了就会「每切一个角色位置都变」），所以钉进自检。
   {
     const geom = BUILTIN_ROLES.map((r) => ({ id: r.id, g: pngGeom(fs.readFileSync(r.image)) }))
     const bad = geom.filter((it) => it.g.w !== 610 || it.g.h !== 610 || it.g.chh !== 587 || it.g.maxX !== 609 || it.g.maxY !== 609)
     check(
-      '六张内置立绘几何统一（610×610 / 内容高 587 / 右边与底边贴齐）',
+      '内置立绘几何统一（' + BUILTIN_ROLES.length + ' 张：610×610 / 内容高 587 / 右边与底边贴齐）',
       bad.length === 0,
       bad.length
         ? JSON.stringify(
@@ -5223,6 +5291,18 @@ try {
     'displayMode 支持 OpenCode Go 档；非法 volcMode 被丢弃（保留原值）',
     dmOc.displayMode === 'opencode' && dmOc.volcMode === 'agent',
     JSON.stringify({ displayMode: dmOc.displayMode, volcMode: dmOc.volcMode })
+  )
+  // WB积分：内置固定档（与 custom 源平行，可手动锁定），写入/回读必须被接受
+  await fetch('http://127.0.0.1:' + port + '/whale/size.json', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scale: 1.5, displayMode: 'credits' }),
+  })
+  const dmCredits = await getJson(port, '/whale/size.json')
+  check(
+    'displayMode 支持 WB积分 固定档（credits）',
+    dmCredits.displayMode === 'credits',
+    'displayMode=' + dmCredits.displayMode
   )
   // 还原，避免影响后续按旧配置断言的用例
   await fetch('http://127.0.0.1:' + port + '/whale/size.json', {

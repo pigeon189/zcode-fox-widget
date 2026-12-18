@@ -11,6 +11,11 @@
 
 ---
 
+## wb-v1.3.8 新增：WB积分 + 自定义模型按 baseURL 自动跟随、WorkBuddy 娘内置
+
+- 「显示」新增内置固定档「WB积分」（不可编辑，与自定义源平行）；自动跟随改为：内置模型走 WB积分，自定义模型（`custom-local:`）按 `models.json` 的 baseURL 匹配各家（本地 Go 中转→OpenCode Go、bigmodel→GLM、火山官方 URL 区分 Coding/Agent/按量等）。
+- 内置角色新增「WorkBuddy娘」并绑定腾讯混元 HY 族；按模型换角色补齐 `hy3 / hy4 / hunyuan`，并统一剥离 `custom-local:` 前缀。
+
 ## wb-v1.3.8 新增：火山方舟 / OpenCode Go 额度档、内置 Go 中转与每轮气泡修正
 
 - 显示下拉新增「火山方舟」「OpenCode Go」两档与「火山套餐」（Coding / Agent Plan）选项，额度卡按档展示对应窗口。

@@ -525,8 +525,8 @@ try {
       roleView.names.indexOf('嘎啦嘛') !== -1 &&
       roleView.names.indexOf('大肥鱼') !== -1 &&
       roleView.names.indexOf('冒烟角色') !== -1 &&
-      roleView.del === 7 &&
-      roleView.builtin === 6 &&
+      roleView.del === 8 &&
+      roleView.builtin === 7 &&
       roleView.open === true &&
       roleView.trigger === '冒烟角色',
     JSON.stringify(roleView)
@@ -581,7 +581,7 @@ try {
   )
   check(
     '删除当前导入角色后回落默认嘎啦嘛（roles 只剩内置、图片 610px）',
-    rolesAfterDelete.roles.length === 6 && rolesAfterDelete.roles.every((r) => r.builtin) &&
+    rolesAfterDelete.roles.length === 7 && rolesAfterDelete.roles.every((r) => r.builtin) &&
       rolesAfterDelete.selected === 'fox' && imgAfterDelete === 610,
     JSON.stringify({ n: rolesAfterDelete.roles.length, selected: rolesAfterDelete.selected, nw: imgAfterDelete })
   )
@@ -619,7 +619,7 @@ try {
   const rolesRestored = await (await fetch('http://127.0.0.1:' + PORT + '/whale/roles.json')).json()
   check(
     '清掉 hiddenBuiltins 后内置形象回来（README 的找回路径）',
-    rolesRestored.roles.filter((r) => r.builtin).length === 6 && rolesRestored.roles.some((r) => r.builtin && r.id === 'gemini'),
+    rolesRestored.roles.filter((r) => r.builtin).length === 7 && rolesRestored.roles.some((r) => r.builtin && r.id === 'gemini'),
     JSON.stringify(rolesRestored.roles.filter((r) => r.builtin).map((r) => r.id))
   )
 
