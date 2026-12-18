@@ -11,7 +11,7 @@
   <a href="https://github.com/pigeon189/zcode-fox-widget/stargazers"><img src="https://img.shields.io/github/stars/pigeon189/zcode-fox-widget?style=flat-square&color=F0A04B" alt="GitHub Stars"></a>
 </p>
 
-> 显示 **今日积分**、**上下文余量**、**本轮消耗 credit**（附 `≈` 等价金额参考值），另有可选的 **DeepSeek 余额**与 **44 个厂商模板**；每轮对话结束弹一颗气泡，报告本轮积分。
+> 显示 **今日积分**、**上下文余量**、**本轮消耗 credit**（附 `≈` 等价金额参考值），另有可选的 **DeepSeek 余额**、**44 个厂商模板**与 **火山方舟 / OpenCode Go 订阅额度档**（自备凭据后可用；按自定义模型 `models.json` 的 baseURL 自动跟随，也可在「显示」下拉手动切档）；每轮对话结束弹一颗气泡，报告本轮积分。
 >
 > 浮层跟着 WorkBuddy 窗口移动、最小化、关闭，指针不在角色上时点击直接穿透；开「桌宠模式」后以整个工作区为家，切应用也不隐身。WorkBuddy 移到另一块显示器时，浮层会在窗口停稳约 0.7 秒后跟到那块屏（桌宠模式仍以启动时所在屏为家）。
 >
@@ -100,13 +100,13 @@
 
 ## 首次配置
 
-**主口径不需要任何 Key**：「今日积分」「上下文余量」「每轮消耗」都是读宿主自己的库与 transcript，装完就有数。只有可选的厂商余额卡才需要配 Key（没配时余额卡显示「未找到 DeepSeek API Key」是正常状态）。
+**主口径不需要任何 Key**：「今日积分」「上下文余量」「每轮消耗」都是读宿主自己的库与 transcript，装完就有数。只有可选的厂商余额卡与额度档才需要配 Key（没配时卡片显示「未找到 DeepSeek API Key」或对应厂商的缺凭据提示，是正常状态）。
 
-查找顺序（`lib/credentials.mjs`）：
+DeepSeek 余额查找顺序（`lib/credentials.mjs`）：
 
 1. 环境变量 `DEEPSEEK_API_KEY`
-2. 插件数据目录 `config.json` 的 `apiKey`（或按模板写的 `vendorKeys.<模板 id>`）
-3. 宿主 `settings.json` 里的凭据候选
+2. 插件数据目录 `config.json` 的 `apiKey`
+3. 宿主 `settings.json` / 其它插件数据目录里能认出的 DeepSeek 凭据候选
 
 <p align="center">
   <img src="docs/readme/credentials.svg" width="980" alt="可选的 DeepSeek API Key 三步查找顺序：环境变量 → 插件配置 → 宿主 settings.json">
@@ -118,11 +118,30 @@
 echo 'sk-xxxxxxxx' | node lib/cli.mjs key   # 走 stdin，不留命令行痕迹
 ```
 
+### 显示源与凭据
+
+「显示」下拉共 8 档：**自动跟随**（默认）/ **WB积分** / **GLM Plan 配额** / **CommandCode 额度** / **火山方舟** / **OpenCode Go** / **GLM 按量** / **DeepSeek**。除 WB积分（主口径，无需凭据）外，各额度档都需要各自配凭据——没配时如实显示「未配置 / 未找到凭据」，不补 0：
+
+| 显示源 | 需要的凭据 | 写入位置（环境变量优先） | 官方链接 |
+|---|---|---|---|
+| WB积分 | **无需 Key** | — | — |
+| 火山方舟（Coding / Agent Plan） | **火山引擎 IAM Access Key（AK/SK）**，V4 签名；**方舟推理 API Key（`ark-…`）无效** | 环境变量 `VOLC_ACCESS_KEY_ID` + `VOLC_ACCESS_KEY_SECRET`（整套别名：`VOLC_ARK_ACCESS_KEY_ID/SECRET`、`VOLC_ACCESS_KEY/VOLC_SECRET_KEY`、`ARK_ACCESS_KEY_ID/SECRET`，整套配对）；或 `config.json` 的 `vendorKeys["volc-access-key-id"]` + `vendorKeys["volc-access-key-secret"]`（同一 IAM 用户） | 鉴权：https://docs.volcengine.com/docs/ark/base-url-and-authentication · 两套 Key 区别：https://docs.volcengine.com/docs/6257/2607681 · 预设策略：https://www.volcengine.com/docs/82379/1263493 · 权限 FAQ：https://www.volcengine.com/docs/82379/1359411 · 创建 AK：https://console.volcengine.com/iam/keymanage · API 密钥简介：https://www.volcengine.com/docs/6499/1326357 · 用量接口：https://ark.volcengine.com/docs/get-usage-details-api |
+| OpenCode Go | 控制台 Go 订阅的**同一把个人 API Key** | 环境变量 `OPENCODE_GO_API_KEY`，或 `config.json` 的 `vendorKeys["opencode-go"]`（内置 Go 中转透传的也是这把 Key） | https://opencode.ai/docs/go |
+| GLM 按量 | 智谱开放平台 API Key | `ZHIPU_API_KEY` / `GLM_API_KEY` / `BIGMODEL_API_KEY`，或 `vendorKeys["bigmodel-glm"]` | https://open.bigmodel.cn/ |
+| DeepSeek 余额 | DeepSeek API Key（`sk-`） | `DEEPSEEK_API_KEY`，或 `config.json` 的 `apiKey`（`key` 命令写入） | https://platform.deepseek.com/api_keys · 余额接口：https://api-docs.deepseek.com/api/get-user-balance |
+| 其它厂商卡 | 对应模板的 Key | 环境变量（`lib/discover.mjs` 的 `ENV_KEY_TABLE`）或 `vendorKeys[<模板 id>]` | 各家控制台 |
+
+**⚠️ 火山方舟 ≠ 方舟 API Key**：额度查询走火山引擎管控面 OpenAPI（`ark.cn-beijing.volcengineapi.com`，V4 HMAC-SHA256 签名），**仅支持 Access Key 鉴权**。方舟推理用的 `ark-…` API Key、IAM 的「API Key 类型凭证」都不能用于这里（实测返回 `InvalidAuthorization`）。建议新建 **IAM 子用户 AK/SK** 并授予预设策略 `ArkReadOnlyAccess`（策略里「限制到项目资源」选**否**）；只给 `ArkExperienceAccess` 不够；主账号 AK/SK 可用但不建议。余额 / 账单（`QueryBalanceAcct` / `ListBill`，billing 服务，需 `BillingCenterReadOnlyAccess`）不在本插件范围。
+
+> 已知接口事实：`GetCodingPlanUsage` 未列入官方 API 概览（官方 `ark-cli` 与社区工具确证可用），存在变更风险；`GetAFPUsage`、`GetUsageDetails` 有官方文档。`whale_config` MCP 与 `cli key` 目前只写 `apiKey`；`vendorKeys` 需手改 `config.json`（保留其余字段）或改用环境变量，`relayMode` 可由菜单「Go 中转」或 `/whale/relay.json` 写入。
+
 `config.json` 常用字段：
 
 | 字段 | 默认 | 作用 |
 |---|---|---|
 | `apiKey` | — | DeepSeek API Key（可选；也可用 `key` 命令写入） |
+| `vendorKeys` | — | 手工给厂商卡 / 额度档填凭据：`vendorKeys["opencode-go"]`（OpenCode Go）、`vendorKeys["bigmodel-glm"]`（GLM）、`vendorKeys["volc-access-key-id"]` + `vendorKeys["volc-access-key-secret"]`（火山方舟 IAM AK/SK，同一 IAM 用户）、`vendorKeys[<模板 id>]` |
+| `relayMode` | `auto` | OpenCode Go 本地中转三态开关：`auto`（按 `models.json` 是否指向本机中转决定）/ `on`（强制启用）/ `off`（强制关闭）；菜单「Go 中转」与 `PUT /whale/relay.json` 写这里 |
 | `usageMode` | `ledger` | 对账口径的兜底初值；挂件初始化后的实际口径存在 `widget-state.json`，以菜单 / MCP 修改为准（`mode` 命令只写这里，菜单保存过设置后不再生效） |
 | `autoStartWidget` | `true` | 会话启动时拉起服务（看门狗也照它怠速） |
 | `autoStartOverlay` | `true` | 顺便拉起浮层（运行时未安装时静默跳过） |
@@ -131,7 +150,7 @@ echo 'sk-xxxxxxxx' | node lib/cli.mjs key   # 走 stdin，不留命令行痕迹
 | `minBalanceRefreshIntervalMs` | `120000` | 上一项两次刷新的最小间隔（毫秒）；下限固定 2 分钟、只能调大（读取时钳在 120000–3600000） |
 | `port` | 自动（默认 39321） | 固定端口，占用时顺延 |
 
-厂商凭据写在 `vendorKeys.<模板 id>`；中转站另有一类**账户级**查询（系统访问令牌 + 用户 ID），写在 `relayAuth.<站点 id> = { token, userId }`——只有 `vendorKeys` 时能查 token 额度，账户余额需要 `relayAuth`。挂件自身的外观与开关（大小、音效、音量、角色、主题、气泡、默认位置、桌宠模式、预警阈值等）在 `widget-state.json`（由挂件菜单写入）；按压泡泡队列与模板单独存 `bubble-content.json` / `bubble-templates.json`。
+厂商凭据写在 `vendorKeys.<模板 id>`；中转站另有一类**账户级**查询（系统访问令牌 + 用户 ID），写在 `relayAuth.<站点 id> = { token, userId }`——只有 `vendorKeys` 时能查 token 额度，账户余额需要 `relayAuth`。挂件自身的外观与开关（大小、音效、音量、角色、主题、气泡、默认位置、桌宠模式、预警阈值、显示档、火山套餐等）在 `widget-state.json`（由挂件菜单写入）；按压泡泡队列与模板单独存 `bubble-content.json` / `bubble-templates.json`。
 
 ## 功能详解
 
@@ -142,6 +161,45 @@ echo 'sk-xxxxxxxx' | node lib/cli.mjs key   # 走 stdin，不留命令行痕迹
 </p>
 
 一轮对话结束后，宿主把这一轮的 credit 与上下文用量写进 `session_usage` 与会话 transcript；挂件按 `conversationRequestId` 取出本轮，优先用宿主结算后的 `credit_json`，宿主还没结算时按 `rawUsage.credit` 兜底并标「结算中」。结果分成两路：气泡报本轮 credit（以及模型调用次数），账本按今日 / 近 7 天 / 逐轮聚合、可搜索；`≈` 金额是参考值，由公开价目折出来，积分主数字不受价目影响。逐档核对用 `node lib/cli.mjs turn`，口径细节见 [数据与计价口径](#数据与计价口径)。
+
+### 显示与自动跟随
+
+菜单「显示」只切换气泡 / 额度卡显示什么，不改变记账与用量记录口径；凭据配置见 [显示源与凭据](#显示源与凭据)。
+
+| 档位 | 取值 | 说明 |
+|---|---|---|
+| 自动跟随（默认） | `auto` | 内置模型走 WB积分；自定义模型按 `models.json` 条目的 baseURL 判源；无条目 / 无 `url` / URL 解析失败 → 回落 WB积分 |
+| WB积分 | `credits` | 宿主算好的订阅积分（主口径，无需凭据） |
+| GLM Plan 配额 | `plan` | 宿主无对应数据源（`/whale/plan.json` 恒 `not-supported-on-workbuddy`），保留档位 |
+| CommandCode 额度 | `cmdgo` | 本地套餐池窗口 |
+| 火山方舟 | `volc` | 按「火山套餐」查询：Coding Plan 百分比窗口 / Agent Plan AFP 窗口；45 秒缓存、不跨套餐回退 |
+| OpenCode Go | `opencode` | 5 小时 / 周 / 月三窗口 + 本地 token（本轮 / 今日）；300 秒缓存 |
+| GLM 按量 | `glm` | 智谱开放平台现金余额 / 今日已用 |
+| DeepSeek | `ds` | DeepSeek 余额（峰谷参考金额） |
+
+自动跟随时按 `~/.workbuddy/models.json` 条目的 `url` 判源（不是按模型名，也不是界面里填的 vendor）：
+
+| `url` 特征 | 判源 | 说明 |
+|---|---|---|
+| 无 `custom-local:` 前缀（宿主内置模型），或自定义模型无条目 / 无 `url` / URL 解析失败 | `credits` | WB积分 |
+| `http://127.0.0.1:<port>/relay` 或 `/relay/...` | `opencode` | OpenCode Go（本地 Go 中转） |
+| `https://ark.cn-beijing.volces.com`，路径 `/api/coding` 或 `/api/coding/v3` | `volc`（`coding`） | 火山 Coding Plan |
+| 同上域名，路径 `/api/plan` 或 `/api/plan/v3` | `volc`（`agent`） | 火山 Agent Plan |
+| 同上域名，路径 `/api/v3` 或非受信任的火山 URL（http / 带端口 / 带 query 等） | `volc-api` | 火山按量（只报消耗，不显示订阅窗口） |
+| `opencode.ai` / `*.opencode.ai`，路径含 `/go` | `opencode` | OpenCode Go |
+| `opencode.ai` / `*.opencode.ai`，路径不含 `/go`（如 `/inference/...`） | `tokens` | 只报消耗量，不冒充 Go 套餐 |
+| `open.bigmodel.cn` / `*.bigmodel.cn` / `api.z.ai` / `*.z.ai` | `glm` | GLM 按量 |
+| `api.deepseek.com` / `*.deepseek.com` | `ds` | DeepSeek 余额 |
+| 其它已识别官方域名（OpenAI / Anthropic / Gemini / 通义 / MiniMax / Kimi / MiMo 等） | 对应源 | — |
+| 其它 host（私有网关、未列出的中转站等） | `tokens` | 未知来源：只显示消耗量，不冒充厂商余额 |
+
+服务端读宿主当前选择的 `sessions.model`，缺失时回落最近一次真实调用的 `requestModelId`；判源结果由 `/whale/session.json` 返回（含 `source` / `modelId` / `customLocal` / `volcMode`）。
+
+**火山方舟**：WorkBuddy 会话没有 providerId / baseUrl 可自动判套餐，设置行另设「火山套餐」（`volcMode`）手动切 Coding Plan / Agent Plan；自动跟随到火山时以 URL 判出的套餐为准并强制刷新额度。两套餐分别查询，选错只会返回 `not-subscribed` / 无窗口，不会跨套餐猜。
+
+**OpenCode Go 本地中转**：自定义模型的 `url` 填 `http://127.0.0.1:<port>/relay/v1/chat/completions` 即可走挂件内置中转——只监听 `127.0.0.1`，为请求补 OpenCode Go 网关要求的 `x-opencode-session` 头、透传 `Authorization`、剥掉 `opencode-go/` / `opencode/` / `custom-local:` 前缀后转发到 `https://opencode.ai/inference/go`；只转发、不存 Key。菜单「Go 中转」三态：`auto`（默认，检测到 `models.json` 有模型指向本机中转才启用）/ `on`（强制启用）/ `off`（强制关闭）；状态看 `/whale/relay.json`。
+
+**缺凭据 / 读不到时**：火山卡显示「未配置火山 IAM 凭据（AK/SK）」，OpenCode Go 卡显示「未找到 OpenCode Go 凭据」；用上一节的排查命令（`/whale/volc.json?mode=coding|agent`、`/whale/opencode.json`、`/whale/relay.json`、`/whale/vendors.json`、`/whale/diag.json`）逐条核对。
 
 ### 浮层与桌宠
 
@@ -203,7 +261,10 @@ node lib/cli.mjs watchdog run         # 守护进程本体（由启动项拉起�
 | `whale_balance` | 余额与今日已用（可选卡） |
 | `whale_last_turn` | 上一轮积分与明细 |
 | `whale_widget` | 服务与浮层的启停 / 状态 |
+| `whale_last_turn` | 上一轮积分与明细 |
 | `whale_config` | 查看或修改配置 |
+
+> `whale_config` 的 `set` 目前只写 `apiKey` 与通用开关，不写 `vendorKeys` / `relayMode` / `displayMode` / `volcMode`：厂商凭据用环境变量或手改 `config.json`，显示档与火山套餐在挂件菜单里切（写入 `widget-state.json`）。
 
 ### 更新与迁移
 
@@ -248,6 +309,10 @@ node lib/cli.mjs watchdog run         # 守护进程本体（由启动项拉起�
 | 厂商模板 | `lib/vendors.mjs` | 44 个厂商模板的凭据解析、出站校验、缓存与归一化 |
 | 定价 | `lib/pricing.mjs` | 峰谷时段判定与 token→金额换算（与 main 分支共享） |
 | 凭据与出站校验 | `lib/credentials.mjs`、`lib/blocked-host.mjs` | 找 API Key、出站白名单与环回 / 私有 / 保留地址判定 |
+| 显示源判源 | `lib/source.mjs` | 模型 id / baseURL → 计费源：`volcModeByUrl`（火山套餐）、`resolveCustomModelSource`（自定义模型按 `models.json` 的 url 判源）、`resolveHostBillingSource`（内置模型恒 WB积分） |
+| 火山方舟额度 | `lib/volc-plan.mjs` | 火山引擎 IAM AK/SK 的 V4 签名；`GetCodingPlanUsage`（Coding Plan 百分比窗口）/ `GetAFPUsage`（Agent Plan AFP 窗口）分别查询，45s 缓存、不跨套餐回退 |
+| OpenCode Go 额度 | `lib/opencode-usage.mjs` | 三窗口（5 小时 / 周 / 月）百分比 + 本地 token，300s 缓存、在途单飞 |
+| OpenCode Go 本地中转 | `lib/go-relay.mjs` | `/relay/*` 透传到 `https://opencode.ai/inference/go`：补 `x-opencode-session`、透传 `Authorization`、剥模型前缀、三态开关（`relayMode`） |
 | 宿主适配层 | `lib/host.mjs` | 与 WorkBuddy 之间所有宿主差异的唯一落点 |
 | 宿主主题 | `lib/host-theme.mjs` | 「跟随 WorkBuddy」的三层判定（观测 / 配置 / 系统） |
 | 会话自启 | `lib/autostart.mjs` | SessionStart 钩子幂等拉起服务 |
@@ -277,7 +342,7 @@ node lib/cli.mjs watchdog run         # 守护进程本体（由启动项拉起�
 | 数据源 | 按量余额接口 + ZCode 本机库 | 宿主 `workbuddy.db` + 会话 transcript |
 | 窗口 | 自建透明置顶浮层 | 同左（跟随 WorkBuddy） |
 | GLM Plan 配额 | 有 | 已砍（宿主无对应数据源） |
-| 火山方舟 / OpenCode Go 额度档 | 有（按会话接入自动跟套餐） | 有（显示下拉手动选档；火山套餐需手动切换 Coding / Agent Plan） |
+| 火山方舟 / OpenCode Go 额度档 | 有（按会话接入自动跟套餐） | 有（自动跟随按 `models.json` 的 url 判源，同 main 的 `volcModeByUrl` 区分 Coding / Agent / 按量；「显示」下拉可手动选档，火山另设 Coding / Agent 套餐开关） |
 | 厂商卡 | 核心功能 | 可选附加（宿主默认无 Key） |
 | 自启 | 会话钩子 + 登录看门进程 | 会话钩子 + 登录看门狗（每 15 秒补活） |
 | 更新 | 挂件内自更新默认开 | 挂件内自更新默认关，走市场刷新 |
@@ -308,8 +373,8 @@ node lib/cli.mjs json              # 结构化输出
 
 | 文件 / 目录 | 内容 |
 |---|---|
-| `config.json` | 配置（Key、口径、端口、自启、跟随间隔、厂商凭据 `vendorKeys` / 中转站 `relayAuth`） |
-| `widget-state.json` | 外观与开关（大小、音效、角色、主题、气泡、默认位置、桌宠模式、预警阈值） |
+| `config.json` | 配置（Key、口径、端口、自启、跟随间隔、厂商凭据 `vendorKeys` / 中转站 `relayAuth`、Go 中转 `relayMode`） |
+| `widget-state.json` | 外观与开关（大小、音效、角色、主题、气泡、默认位置、桌宠模式、预警阈值、显示档 `displayMode`、火山套餐 `volcMode`） |
 | `usage-ledger.json` | 记账账本（记账口径的累计） |
 | `roles.json` + `roles/`、`sounds.json` + `sounds/`、`bubble-imgs.json` + `bubble-imgs/` | 自定义角色、音效集、泡泡图库 |
 | `bubble-content.json`、`bubble-templates.json` | 按压泡泡队列与模板 |
@@ -340,6 +405,14 @@ node lib/cli.mjs json              # 结构化输出
 | 浮层里点不动 / 数字框打不了字 | 指针先落在角色上；输入控件按上去才接管键盘（旧版浮层可能没有） |
 | 背景图 / 音效改了不生效 | 资产路由 `no-store`，强刷即可；确认替换的是 `assets/` 下的同名文件 |
 | 余额卡说「未找到 DeepSeek API Key」 | 预期：宿主默认没有用户自带凭据，想用就自己配 |
+| 火山卡显示「未配置火山 IAM 凭据（AK/SK）」 | 未配火山引擎 AK/SK：设 `VOLC_ACCESS_KEY_ID` + `VOLC_ACCESS_KEY_SECRET`，或在 `config.json` 写 `vendorKeys["volc-access-key-id"]` / `["volc-access-key-secret"]`（`/whale/volc.json` 返回 `reason: no-credentials`） |
+| 火山额度 401 / 403 | 用了方舟 API Key（`ark-…`）或 IAM「API Key 类型凭证」不行——额度接口只认火山引擎 IAM Access Key（AK/SK）；403 另查 IAM 子用户是否授予 `ArkReadOnlyAccess`（「限制到项目资源」选**否**）。详见 [显示源与凭据](#显示源与凭据) |
+| 火山窗口不对 / 404 | 套餐选错：设置行「火山套餐」切 Coding Plan / Agent Plan，或 curl 带 `?mode=coding` / `?mode=agent`；两套餐分别取数、不跨套餐回退 |
+| 火山提示本机时间偏差 | `InvalidTimestamp` = 本机时钟偏差超过 15 分钟，校准时间后重试 |
+| OpenCode Go 显示「未找到 OpenCode Go 凭据」/ 401 | 配 `OPENCODE_GO_API_KEY` 或 `vendorKeys["opencode-go"]`；401 = Key 失效或被吊销，控制台重新生成后同步更新模型条目与 `vendorKeys` |
+| 自动跟随落回「WB积分」 | 当前是内置模型（`customLocal:false`），或自定义模型在 `models.json` 无条目 / 无 `url` / URL 解析失败 → 按设计回落；看 `/whale/session.json` |
+| 自动跟随显示「未知来源（tokens）」 | 模型 `url` 不在判源表内（私有网关 / 未列出中转站），或 `opencode.ai` 路径不含 `/go`；按 [显示与自动跟随](#显示与自动跟随) 核对 `url` |
+| `/relay/*` 返回 503 `relay_disabled` | `/whale/relay.json` 看 `mode` / `enabled` / `reason` / `detectedEntries`：`off` → 菜单勾选「Go 中转」；`auto_no_entries` → `models.json` 无模型指向 `http://127.0.0.1:<port>/relay/v1/chat/completions`，改 url 或强制启用；上游不可达为 502 `relay_upstream_unreachable` |
 | `autostart.log` 写 `overlay=skipped:no-runtime` | 运行时被卸载清空了：`desktop install` 重装，并确认 `desktop-runtime/node_modules/electron/dist` 下有 `electron.exe`、`icudtl.dat`、`v8_context_snapshot.bin` 三个文件（缺任一即装了一半） |
 | `overlay-spawn.log` 里 `GPU process exited...code=5` 后 `FATAL: GPU process isn't usable` | 从脚本 / agent 进程树直接 spawn 了 Electron。浮层交给宿主侧拉起（MCP `whale_widget` 的 `overlay_start`），手工跑要 `env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS` |
 | `watchdog.log` 恒 `init: wbUp=false` | 多为假阴性：`tasklist` 在受限环境被拦；或 `cache/<市场>/fox-widget/` 残留旧版本目录、启动项脚本按目录 mtime 选中了它。只留一个版本目录最稳 |
@@ -355,6 +428,8 @@ node lib/cli.mjs json              # 结构化输出
 - 穿透的代价：点击前指针得先落在角色上。
 - 每轮消耗只统计 WorkBuddy 记录的会话轮次，宿主外直接调用的 API 不计入。
 - 内置 Go 中转仅监听 `127.0.0.1`、只做转发不存 Key，非 OpenCode 官方客户端；是否使用请自行确认符合 OpenCode Go 服务条款。
+- 火山方舟额度接口是管控面 OpenAPI（V4 签名），`GetCodingPlanUsage` 未列入官方 API 概览、存在变更风险；仅覆盖个人版 Coding / Agent Plan（席位版未实现），余额 / 账单不在本插件范围。
+- OpenCode Go 额度（5 小时 / 周 / 月）只显示在额度卡与用量摘要（5 分钟轮询），不默认弹额度变化气泡；GLM / DeepSeek 余额卡不读取 `models.json` 的 apiKey（只读环境变量 / `config.json` / 宿主 settings）。
 
 ## 卸载
 
