@@ -3,7 +3,7 @@
 </div>
 
 <p align="center">
-  <a href="https://github.com/pigeon189/zcode-fox-widget/releases/tag/wb-v1.3.5"><img src="https://img.shields.io/badge/version-wb--v1.3.5-F0A04B?style=flat-square" alt="版本 wb-v1.3.5"></a>
+  <a href="https://github.com/pigeon189/zcode-fox-widget/releases/tag/wb-v1.3.8"><img src="https://img.shields.io/badge/version-wb--v1.3.8-F0A04B?style=flat-square" alt="版本 wb-v1.3.8"></a>
   <a href="https://github.com/pigeon189/zcode-fox-widget/tree/workbuddy"><img src="https://img.shields.io/badge/branch-workbuddy-576082?style=flat-square" alt="workbuddy 分支"></a>
   <img src="https://img.shields.io/badge/platform-Windows-576082?style=flat-square" alt="Windows">
   <img src="https://img.shields.io/badge/node-%E2%89%A5%2022.5-3F7D58?style=flat-square" alt="Node.js ≥ 22.5">
