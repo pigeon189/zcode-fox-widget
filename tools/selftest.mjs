@@ -1025,6 +1025,37 @@ function check(name, ok, detail) {
         fetchCount === 3 && same.sampledAt === changed.sampledAt,
         JSON.stringify({ fetchCount, sampledAt: same.sampledAt, prev: changed.sampledAt })
       )
+      // TTL 内换 Key 立即取新账号，旧缓存不得复用。
+      nowMs += 1000
+      process.env.OPENCODE_GO_API_KEY = 'selftest-ocg-key-B'
+      rollingPct = 17
+      const switched = await readOpencodeUsage(false)
+      check('OCG 额度：TTL 内换 Key 立即取数', fetchCount === 4 && switched.windows[0].percentUsed === 17, 'fetchCount=' + fetchCount)
+      // 旧请求在途时切换账号，新请求独立；晚到的旧结果不能覆盖新缓存。
+      let releaseOld
+      const response = (percent) => ({ ok: true, status: 200, text: async () => JSON.stringify({
+        usage: { rolling: { percent, resetsAt: '2026-12-18T06:55:16.000Z' } },
+      }) })
+      globalThis.fetch = async (_url, opts) => {
+        fetchCount++
+        if (opts.headers.Authorization === 'Bearer selftest-ocg-key-B') {
+          return new Promise((resolve) => {
+            const timeout = setTimeout(() => resolve(response(19)), 2000)
+            releaseOld = () => { clearTimeout(timeout); resolve(response(19)) }
+          })
+        }
+        return response(27)
+      }
+      const oldPending = readOpencodeUsage(true)
+      process.env.OPENCODE_GO_API_KEY = 'selftest-ocg-key-C'
+      const fresh = await readOpencodeUsage(false)
+      if (releaseOld) releaseOld()
+      const stale = await oldPending
+      const stillFresh = await readOpencodeUsage(false)
+      check('OCG 额度：在途换 Key 不复用旧请求，旧响应晚到不回灌',
+        !!releaseOld && fresh.ok && fresh.windows[0].percentUsed === 27 &&
+        !stale.ok && stale.windows.length === 0 && stillFresh.windows[0].percentUsed === 27 && fetchCount === 6,
+        JSON.stringify({ fetchCount, fresh: fresh.windows, stale: stale.reason, cached: stillFresh.windows }))
     } finally {
       globalThis.fetch = origFetch
       Date.now = origNow
@@ -2673,6 +2704,21 @@ try {
       atIn + 1500,
       true
     )
+    // 最终回复已写而宿主账单仍仅有首笔 1.5，等足结算窗。
+    const provisional = readLatestTurn()
+    check('宿主积分尾笔未落账：暂估为 transcript 合计，partial=true',
+      provisional.ok && provisional.credit === 4.5 && provisional.partial && !provisional.settled,
+      JSON.stringify({ credit: provisional.credit, partial: provisional.partial, settled: provisional.settled }))
+    let transient = null
+    const transientDeadline = Date.now() + 9000
+    while (Date.now() < transientDeadline) {
+      await new Promise((r) => setTimeout(r, 400))
+      transient = await getJson(port, '/whale/last-turn.json')
+      if (transient && transient.turn === 'turn_inprog') break
+    }
+    check('结算超时气泡：保留暂估标志，不把首笔当整轮最终金额',
+      transient && transient.turn === 'turn_inprog' && transient.credit === 4.5 && transient.partial === true,
+      JSON.stringify({ credit: transient && transient.credit, partial: transient && transient.partial }))
     hostCredits['turn_inprog'] = 4.5
     writeUsage(50_000, 200_000, Date.now())
     let curTurn = null
@@ -2680,17 +2726,17 @@ try {
     while (Date.now() < deadlineCur) {
       await new Promise((r) => setTimeout(r, 400))
       curTurn = await getJson(port, '/whale/last-turn.json')
-      if (curTurn && curTurn.turn === 'turn_inprog') break
+      if (curTurn && curTurn.turn === 'turn_inprog' && curTurn.partial === false) break
     }
     check(
-      '本轮最终回复行落盘即弹本轮整轮积分（offset=0，credit=4.5 取宿主 credit_json）',
+      '宿主补齐结算后更新同一轮积分（credit=4.5，不重复递增 seq）',
       curTurn &&
         curTurn.turn === 'turn_inprog' &&
         curTurn.credit === 4.5 &&
         curTurn.amount === 4.5 &&
         curTurn.currency === 'CREDIT' &&
-        curTurn.partial === false,
-      JSON.stringify({ turn: curTurn && curTurn.turn, credit: curTurn && curTurn.credit, partial: curTurn && curTurn.partial })
+        curTurn.partial === false && transient && curTurn.seq === transient.seq,
+      JSON.stringify({ turn: curTurn && curTurn.turn, credit: curTurn && curTurn.credit, partial: curTurn && curTurn.partial, seq: curTurn && curTurn.seq })
     )
   }
 
