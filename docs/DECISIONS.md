@@ -113,8 +113,17 @@ Chromium 的遮挡判定（`IsWindowVisibleAndFullyOpaque`）计为「完全不�
 **结论**：主显示用宿主算好的 `credit_json`；「今日积分」按 transcript 聚合（`credit_json` 是
 按请求覆盖的，只能当最后一轮权威值）。等价金额只作参考，按公开价目折算并标 `≈`。
 
-**依据**：宿主逐次模型调用就预落账，一轮常有多次调用；新轮一出现就弹「上一轮」会弹成刚开跑
-的那轮（用户实测）。所以只在**轮次推进**时弹上一轮。
+**依据**：主仓库 main（ZCode 线）的 `pollTurnCost` 在 `turnIdentity` 变化时直接发布
+`readLatestTurn()` 拿到的**最新一轮**（不是上一轮）——因为它的数据源是 `turn_usage`
+表 `WHERE status='completed'`，新轮次只有跑完才会出现（2026-12-18 核对 main 源码）。
+WorkBuddy 线没有 `turn_usage`，旧的 1.3.6 移植在 transcript 首个 `rawUsage`（刚开跑的
+第一次模型调用）就换 rid，于是加了 `readLatestTurn(1)` 弹「上一轮」的折中，导致气泡每轮
+都**滞后一轮**、对不上用量表（2026-12-18 实测）。
+现改为与 main 同语义（收尾才换身份、发布 offset=0 的本轮）：以**本轮最终回复行**
+（transcript 的 `type=message / role=assistant`，当前宿主 5.13.x 已完成轮 100% 以它收尾
+且每轮至多一条）作为 `status='completed'` 的等价判据，落盘即弹**本轮**整轮积分；
+`credit_json` 尚未追平时短等重试（最多 4s）。只有无最终回复行（被中断/出错）的轮，才在
+下一轮启动时由兜底分支补报上一轮。
 
 **别踩**：`splitInputTokens()` 必须减掉缓存命中——DeepSeek / GLM / WorkBuddy 的
 `prompt_tokens` 都含缓存命中，不减会让金额虚高十几倍。
@@ -128,6 +137,18 @@ Chromium 的遮挡判定（`IsWindowVisibleAndFullyOpaque`）计为「完全不�
 发布物完整性另外由签名清单保证（`verifyReleaseFiles`），镜像只影响「能不能下到」。
 
 **别踩**：清单外的文件在运行时忽略（不写盘）、在发布自检里报错；别把两者混成一个开关。
+
+## third-party-quota · 火山方舟与 OpenCode Go 额度档（手动档） {#third-party-quota}
+**决策**：自 main 移植 `volc-plan.mjs` 与 `opencode-usage.mjs`，在「显示」下拉中以
+**手动档**（`volc` / `opencode`）呈现，火山方舟再以 `volcMode`（`coding` / `agent`）
+手选套餐；不做按会话自动判源。
+
+**依据**：main 靠会话的 `providerId` / baseUrl 判定套餐（`volc-view.mjs`），
+WorkBuddy 的会话表与 transcript 只有裸模型 id、没有 provider/baseUrl，
+自动判源只能靠猜。额度接口（`/zen/go/v1/usage`、`GetCodingPlanUsage` / `GetAFPUsage`）
+本身与模型无关，手动选档即可取到正确数字：OCG 凭据取 `vendorKeys['opencode-go']`
+或 `OPENCODE_GO_API_KEY`；火山 IAM AK/SK 取环境变量或 `vendorKeys['volc-access-key-id'/'volc-access-key-secret']`
+（模型调用的 `ark-…` Coding Plan Key 不能用于额度查询）。
 
 ## relay-quota · 中转站额度卡的三种形态 {#relay-quota}
 

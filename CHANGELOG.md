@@ -11,6 +11,15 @@
 
 ---
 
+## wb-v1.3.8 新增：自动跟随与 WorkBuddy 娘、火山方舟 / OpenCode Go 额度档与每轮气泡修正
+
+- 「显示」新增内置固定档「WB积分」（不可编辑，与自定义源平行）；自动跟随改为：内置模型走 WB积分，自定义模型（`custom-local:`）按 `models.json` 的 baseURL 匹配各家（本地 Go 中转→OpenCode Go、bigmodel→GLM、火山官方 URL 区分 Coding/Agent/按量等）。
+- 内置角色新增「WorkBuddy娘」并绑定腾讯混元 HY 族；按模型换角色补齐 `hy3 / hy4 / hunyuan`，并统一剥离 `custom-local:` 前缀。
+- 显示下拉新增「火山方舟」「OpenCode Go」两档与「火山套餐」（Coding / Agent Plan）选项，额度卡按档展示对应窗口。
+- 内置 OpenCode Go 本地中转（`/relay/*`）：为自定义模型请求补 `x-opencode-session` 头并透传 Key，菜单可三态开关，无需另起进程。
+- 每轮消耗气泡改为在本轮结束时即报本轮整轮积分，不再滞后一轮等下一次提问；自定义模型（宿主不记积分）不再等 4 秒结算窗；被中断的轮次仍由兜底在下一轮补报。
+- 新增火山方舟 IAM 签名取数与 OpenCode Go 三窗口缓存取数，凭据发现补 `OPENCODE_GO_API_KEY`；WorkBuddy 无 provider 前缀，沿用 main 的手动显示档。
+
 ## wb-v1.3.7 修复：WorkBuddy 5.12.3 兼容与角色台词同步
 
 - 修复 WorkBuddy 5.12.3 下会话工具不显示、桌面浮层不跟随和看门狗误判宿主未运行的问题，保留旧版兼容。

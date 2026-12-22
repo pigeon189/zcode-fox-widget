@@ -349,14 +349,14 @@ try {
   const creditView = await pollEval(
     cdp,
     "(function(){var l=document.querySelector('.zcwv-label'),a=document.querySelector('.zcwv-amount');" +
-      "if(!l||!a||l.textContent!=='今日积分')return null;" +
+      "if(!l||!a||l.textContent!=='WB积分')return null;" +
       "var t=a.textContent;if(!t||t==='…'||t==='--')return null;" +
       "return l.textContent+' | '+t})()",
     20000
   )
   check(
-    'auto 跟随：主显示为「今日积分」（订阅积分口径，主数字是积分）',
-    typeof creditView === 'string' && /^\d/.test(String(creditView).split(' | ')[1] || ''),
+    'auto 跟随：主显示为「WB积分」（订阅积分口径，实际积分 12.00）',
+    creditView === 'WB积分 | 12.00',
     'view=' + JSON.stringify(creditView)
   )
 
@@ -525,8 +525,8 @@ try {
       roleView.names.indexOf('嘎啦嘛') !== -1 &&
       roleView.names.indexOf('大肥鱼') !== -1 &&
       roleView.names.indexOf('冒烟角色') !== -1 &&
-      roleView.del === 7 &&
-      roleView.builtin === 6 &&
+      roleView.del === 8 &&
+      roleView.builtin === 7 &&
       roleView.open === true &&
       roleView.trigger === '冒烟角色',
     JSON.stringify(roleView)
@@ -581,7 +581,7 @@ try {
   )
   check(
     '删除当前导入角色后回落默认嘎啦嘛（roles 只剩内置、图片 610px）',
-    rolesAfterDelete.roles.length === 6 && rolesAfterDelete.roles.every((r) => r.builtin) &&
+    rolesAfterDelete.roles.length === 7 && rolesAfterDelete.roles.every((r) => r.builtin) &&
       rolesAfterDelete.selected === 'fox' && imgAfterDelete === 610,
     JSON.stringify({ n: rolesAfterDelete.roles.length, selected: rolesAfterDelete.selected, nw: imgAfterDelete })
   )
@@ -606,7 +606,9 @@ try {
   )
   check(
     '删掉内置「嘎啦嘛」：列表不再有它、选中项换人、图片仍可用',
-    rolesAfterBuiltinDel.roles.filter((r) => r.builtin).map((r) => r.id).join(',') === 'whale,gpt,kimi,xiaoke,gemini' &&
+    rolesAfterBuiltinDel.roles.filter((r) => r.builtin).map((r) => r.id).sort().join(',') ===
+        rolesAfterDelete.roles.filter((r) => r.builtin && r.id !== 'fox').map((r) => r.id).sort().join(',') &&
+      rolesAfterBuiltinDel.roles.some((r) => r.builtin && r.id === 'workbuddy') &&
       rolesAfterBuiltinDel.selected !== 'fox' &&
       imgAfterBuiltinDel > 1,
     JSON.stringify({ builtins: rolesAfterBuiltinDel.roles.filter((r) => r.builtin).map((r) => r.id), selected: rolesAfterBuiltinDel.selected, nw: imgAfterBuiltinDel })
@@ -619,7 +621,7 @@ try {
   const rolesRestored = await (await fetch('http://127.0.0.1:' + PORT + '/whale/roles.json')).json()
   check(
     '清掉 hiddenBuiltins 后内置形象回来（README 的找回路径）',
-    rolesRestored.roles.filter((r) => r.builtin).length === 6 && rolesRestored.roles.some((r) => r.builtin && r.id === 'gemini'),
+    rolesRestored.roles.filter((r) => r.builtin).length === 7 && rolesRestored.roles.some((r) => r.builtin && r.id === 'gemini'),
     JSON.stringify(rolesRestored.roles.filter((r) => r.builtin).map((r) => r.id))
   )
 
@@ -2787,9 +2789,9 @@ try {
   await new Promise((r) => setTimeout(r, 600))
   const upMenu = JSON.parse(
     await cdp.eval(
-      "(function(){var st=document.querySelector('.zcwv-update-state');var bs=document.querySelectorAll('.zcwv-menu-row button');var btn=null;" +
+      "(function(){var bs=document.querySelectorAll('.zcwv-menu-row button');var btn=null;" +
         "for(var i=0;i<bs.length;i++){if(bs[i].textContent.indexOf('\\u68c0\\u67e5\\u66f4\\u65b0')===0)btn=bs[i]}" +
-        "return JSON.stringify({state:st?st.textContent:null,hasBtn:!!btn})})()"
+        "var st=btn&&btn.closest('.zcwv-menu-row').querySelector('.zcwv-update-state');return JSON.stringify({state:st?st.textContent:null,hasBtn:!!btn})})()"
     )
   )
   check(
@@ -2928,7 +2930,7 @@ try {
         "for(var i=0;i<bs.length;i++){if(bs[i].textContent.indexOf('\\u68c0\\u67e5\\u66f4\\u65b0')===0)btn=bs[i]}" +
         "if(!btn)return JSON.stringify({err:'no-btn'});btn.click();" +
         "var p=document.querySelector('.zcwv-update');if(!p)return JSON.stringify({err:'no-panel'});" +
-        "var st=document.querySelector('.zcwv-update-state');var mig=p.querySelector('.zcwv-update-mig');" +
+        "var st=btn.closest('.zcwv-menu-row').querySelector('.zcwv-update-state');var mig=p.querySelector('.zcwv-update-mig');" +
         "var labels=[];var pb=p.querySelectorAll('button');for(var j=0;j<pb.length;j++)labels.push(pb[j].textContent);" +
         "return JSON.stringify({state:st?st.textContent:null,labels:labels,migVisible:mig&&mig.style.display!=='none'," +
         "migText:mig?mig.textContent:''})})()"
